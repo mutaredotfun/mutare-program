@@ -1,0 +1,960 @@
+//! Runs the built program (target/deploy-devnet/mutare_program.so) under Mollusk with the real mainnet SPL Token,
+//! Associated Token Account and Metaplex Token Metadata programs (tests/fixtures). The DAMM v2 pool is a stand-in
+//! account with the fields register_pool reads; collect_fees (a CPI into DAMM v2) is tested on devnet.
+//! Run with `bash scripts/build.sh`.
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use mollusk_svm::{
+    program::loader_keys::{LOADER_V2, LOADER_V3},
+    result::{InstructionResult, ProgramResult as PR},
+    Mollusk, MolluskContext,
+};
+use mutare_program::{consts, state, tag};
+use solana_account::Account;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_program_error::ProgramError;
+use solana_pubkey::Pubkey;
+
+type Ctx = MolluskContext<HashMap<Pubkey, Account>>;
+
+const SOL: u64 = 1_000_000_000;
+const TOKENS: u64 = 1_000_000; // 1 whole token in base units (6 decimals)
+const RENT_TOKEN_ACCOUNT: u64 = 2_039_280;
+/// Pyth feed ids: SOL/USD, and USDC/USD (the devnet mock stock plays a $1 stock).
+const SOL_FEED: [u8; 32] = [239, 13, 139, 111, 218, 44, 235, 164, 29, 161, 93, 64, 149, 209, 218, 57, 42, 13, 47, 142, 208, 198, 199, 188, 15, 76, 250, 200, 194, 128, 181, 109];
+const STOCK_FEED: [u8; 32] = [234, 160, 32, 198, 28, 196, 121, 113, 40, 19, 70, 28, 225, 83, 137, 74, 150, 166, 192, 11, 33, 237, 12, 252, 39, 152, 209, 249, 169, 233, 201, 74];
+fn stock() -> Pubkey {
+    pk(&consts::LEGACY_ASSETS[1])
+}
+fn asset_pda(mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[state::ASSET_SEED, mint.as_ref()], &pid()).0
+}
+/// An asset record as `add_asset` + `set_asset_price` leave it.
+fn put_asset(c: &Ctx, mint: &Pubkey, decimals: u8, feed: Option<[u8; 32]>, ref_price: u128, symbol: &[u8]) {
+    let (a, bump) = Pubkey::find_program_address(&[state::ASSET_SEED, mint.as_ref()], &pid());
+    let mut d = vec![0u8; state::ASSET_LEN];
+    d[0] = state::ASSET_DISC;
+    d[state::asset::BUMP] = bump;
+    d[state::asset::ENABLED] = 1;
+    d[state::asset::DECIMALS] = decimals;
+    d[state::asset::MINT].copy_from_slice(mint.as_ref());
+    if let Some(f) = feed {
+        d[state::asset::FEED].copy_from_slice(&f);
+    }
+    d[state::asset::REF_PRICE].copy_from_slice(&ref_price.to_le_bytes());
+    state::write_i64(&mut d, state::asset::REF_AT, c.mollusk.sysvars.clock.unix_timestamp);
+    d[state::asset::SYMBOL_LEN] = symbol.len() as u8;
+    d[state::asset::SYMBOL.start..state::asset::SYMBOL.start + symbol.len()].copy_from_slice(symbol);
+    put(c, a, Account { lamports: SOL, data: d, owner: pid(), executable: false, rent_epoch: 0 });
+}
+
+fn pk(a: &pinocchio::Address) -> Pubkey {
+    Pubkey::new_from_array(*a.as_array())
+}
+fn pid() -> Pubkey {
+    pk(&mutare_program::ID)
+}
+fn token_program() -> Pubkey {
+    pk(&consts::TOKEN_PROGRAM)
+}
+fn meta_program() -> Pubkey {
+    pk(&consts::METADATA_PROGRAM)
+}
+fn wsol() -> Pubkey {
+    pk(&consts::WSOL)
+}
+fn custom(e: mutare_program::error::MutareError) -> PR {
+    PR::Failure(ProgramError::Custom(e as u32))
+}
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/fixtures/{name}.so", env!("CARGO_MANIFEST_DIR"))).expect("fixture missing: run scripts/build.sh")
+}
+
+fn ctx() -> Ctx {
+    let mut m = Mollusk::new(&pid(), "mutare_program");
+    m.add_program_with_loader_and_elf(&token_program(), &LOADER_V2, &fixture("spl_token"));
+    m.add_program_with_loader_and_elf(&pk(&consts::ATA_PROGRAM), &LOADER_V2, &fixture("spl_ata"));
+    m.add_program_with_loader_and_elf(&meta_program(), &LOADER_V3, &fixture("mpl_token_metadata"));
+    m.add_program_with_loader_and_elf(&pk(&consts::MEMO_PROGRAM), &LOADER_V2, &fixture("spl_memo"));
+    m.sysvars.clock.unix_timestamp = 1_800_000_000;
+    let c = m.with_context(HashMap::new());
+    put_asset(&c, &wsol(), 9, Some(SOL_FEED), 1_000_000_000 * 1_000_000, b"SOL");
+    put_asset(&c, &stock(), 6, Some(STOCK_FEED), 14_577_000 * 1_000_000, b"STOCK");
+    c
+}
+
+fn put(c: &Ctx, k: Pubkey, a: Account) {
+    c.account_store.borrow_mut().insert(k, a);
+}
+fn get(c: &Ctx, k: &Pubkey) -> Account {
+    c.account_store.borrow().get(k).cloned().unwrap_or_default()
+}
+fn store(c: &Ctx) -> Rc<RefCell<HashMap<Pubkey, Account>>> {
+    c.account_store.clone()
+}
+fn warp(c: &mut Ctx, secs: i64) {
+    c.mollusk.sysvars.clock.unix_timestamp += secs;
+}
+
+fn sol_account(lamports: u64) -> Account {
+    Account::new(lamports, 0, &solana_sdk_ids::system_program::id())
+}
+fn token_account(mint: &Pubkey, owner: &Pubkey, amount: u64, native: bool) -> Account {
+    let mut d = vec![0u8; 165];
+    d[0..32].copy_from_slice(mint.as_ref());
+    d[32..64].copy_from_slice(owner.as_ref());
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1; // initialized
+    let mut lamports = RENT_TOKEN_ACCOUNT;
+    if native {
+        d[109..113].copy_from_slice(&1u32.to_le_bytes());
+        d[113..121].copy_from_slice(&RENT_TOKEN_ACCOUNT.to_le_bytes());
+        lamports += amount;
+    }
+    Account { lamports, data: d, owner: token_program(), executable: false, rent_epoch: 0 }
+}
+fn amount_of(c: &Ctx, k: &Pubkey) -> u64 {
+    u64::from_le_bytes(get(c, k).data[64..72].try_into().unwrap())
+}
+fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[owner.as_ref(), token_program().as_ref(), mint.as_ref()], &pk(&consts::ATA_PROGRAM)).0
+}
+fn s(bytes: &[u8]) -> Vec<u8> {
+    let mut v = vec![bytes.len() as u8];
+    v.extend_from_slice(bytes);
+    v
+}
+
+struct Coin {
+    dev: Pubkey,
+    mint: Pubkey,
+    coin: Pubkey,
+    metadata: Pubkey,
+}
+
+fn launch(c: &Ctx, name: &[u8], symbol: &[u8], uri: &[u8]) -> (Coin, InstructionResult) {
+    let dev = Pubkey::new_unique();
+    let mint = Pubkey::new_unique();
+    put(c, dev, sol_account(100 * SOL));
+    let (coin, bump) = Pubkey::find_program_address(&[state::COIN_SEED, mint.as_ref()], &pid());
+    let metadata = Pubkey::find_program_address(&[b"metadata", meta_program().as_ref(), mint.as_ref()], &meta_program()).0;
+    let mut data = vec![tag::LAUNCH, bump];
+    data.extend(s(name));
+    data.extend(s(symbol));
+    data.extend(s(uri));
+    data.push(state::FEE_HOLDERS);
+    let ix = Instruction::new_with_bytes(
+        pid(),
+        &data,
+        vec![
+            AccountMeta::new(dev, true),
+            AccountMeta::new(mint, true),
+            AccountMeta::new(coin, false),
+            AccountMeta::new(metadata, false),
+            AccountMeta::new(ata(&dev, &mint), false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(pk(&consts::ATA_PROGRAM), false),
+            AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
+            AccountMeta::new_readonly(meta_program(), false),
+        ],
+    );
+    let r = c.process_instruction(&ix);
+    (Coin { dev, mint, coin, metadata }, r)
+}
+
+/// A stand-in DAMM v2 pool with the fields register_pool checks, and its token A vault holding `in_pool`.
+fn fake_pool(c: &Ctx, k: &Coin, creator: &Pubkey, in_pool: u64) -> (Pubkey, Pubkey) {
+    fake_pool_q(c, k, creator, in_pool, &wsol(), consts::START_SQRT_PRICE)
+}
+fn fake_pool_q(c: &Ctx, k: &Coin, creator: &Pubkey, in_pool: u64, quote: &Pubkey, start: u128) -> (Pubkey, Pubkey) {
+    let pool = Pubkey::new_unique();
+    let a_vault = Pubkey::new_unique();
+    let mut d = vec![0u8; consts::damm_pool::LEN];
+    d[consts::damm_pool::CREATOR].copy_from_slice(creator.as_ref());
+    d[consts::damm_pool::TOKEN_A_MINT].copy_from_slice(k.mint.as_ref());
+    d[consts::damm_pool::TOKEN_B_MINT].copy_from_slice(quote.as_ref());
+    d[consts::damm_pool::TOKEN_A_VAULT].copy_from_slice(a_vault.as_ref());
+    // Mutare's launch terms.
+    d[consts::damm_pool::SQRT_MIN_PRICE].copy_from_slice(&start.to_le_bytes());
+    d[consts::damm_pool::SQRT_MAX_PRICE].copy_from_slice(&consts::MAX_SQRT_PRICE.to_le_bytes());
+    d[consts::damm_pool::FEE_CLIFF].copy_from_slice(&consts::LAUNCH_CLIFF_FEE.to_le_bytes());
+    d[consts::damm_pool::FEE_MODE] = consts::LAUNCH_FEE_MODE;
+    d[consts::damm_pool::FEE_PERIODS].copy_from_slice(&consts::LAUNCH_FEE_PERIODS.to_le_bytes());
+    d[consts::damm_pool::FEE_FREQUENCY].copy_from_slice(&consts::LAUNCH_FEE_PERIOD_SLOTS.to_le_bytes());
+    d[consts::damm_pool::FEE_REDUCTION].copy_from_slice(&consts::LAUNCH_FEE_REDUCTION.to_le_bytes());
+    d[consts::damm_pool::COLLECT_FEE_MODE] = 1;
+    d[consts::damm_pool::ACTIVATION_TYPE] = 0;
+    // What DAMM's pool creation leaves the dev: the supply minus what the pool took.
+    put(c, ata(&k.dev, &k.mint), token_account(&k.mint, &k.dev, consts::SUPPLY.saturating_sub(in_pool), false));
+    put(c, pool, Account { lamports: SOL, data: d, owner: pk(&consts::DAMM_V2), executable: false, rent_epoch: 0 });
+    put(c, a_vault, token_account(&k.mint, &pk(&consts::DAMM_POOL_AUTHORITY), in_pool, false));
+    (pool, a_vault)
+}
+
+fn register_ix(k: &Coin, pool: &Pubkey, a_vault: &Pubkey) -> Instruction {
+    register_ix_q(k, pool, a_vault, &wsol())
+}
+fn register_ix_q(k: &Coin, pool: &Pubkey, a_vault: &Pubkey, quote: &Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        pid(),
+        &[tag::REGISTER_POOL],
+        vec![
+            AccountMeta::new(k.coin, false),
+            AccountMeta::new_readonly(*pool, false),
+            AccountMeta::new_readonly(*a_vault, false),
+            AccountMeta::new_readonly(pk(&consts::MEMO_PROGRAM), false),
+            AccountMeta::new_readonly(asset_pda(quote), false),
+        ],
+    )
+}
+
+/// A holder with `amount` whole tokens (as if bought from the pool).
+fn holder(c: &Ctx, k: &Coin, amount: u64) -> (Pubkey, Pubkey) {
+    let who = Pubkey::new_unique();
+    put(c, who, sol_account(10 * SOL));
+    let acc = ata(&who, &k.mint);
+    put(c, acc, token_account(&k.mint, &who, amount * TOKENS, false));
+    (who, acc)
+}
+
+fn coin_field_u64(c: &Ctx, k: &Coin, r: core::ops::Range<usize>) -> u64 {
+    state::read_u64(&get(c, &k.coin).data, r)
+}
+
+fn proposal_pda(k: &Coin, round: u64, index: u32) -> (Pubkey, u8) {
+    ROUND_HINT.with(|r| *r.borrow_mut() = round);
+    Pubkey::find_program_address(&[state::PROPOSAL_SEED, k.coin.as_ref(), &round.to_le_bytes(), &index.to_le_bytes()], &pid())
+}
+
+fn propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, name: &[u8], symbol: &[u8]) -> (Instruction, Pubkey) {
+    let (p, pb) = proposal_pda(k, round, index);
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_RENAME];
+    data.extend(s(name));
+    data.extend(s(symbol));
+    data.extend(s(b"https://mutare.fun/m/x.json"));
+    data.extend([7u8; 32]);
+    (propose_with(k, proposer, proposer_token, p, data), p)
+}
+
+fn ticket_pda(k: &Coin, p: &Pubkey, proposer: &Pubkey) -> Pubkey {
+    let _ = p;
+    Pubkey::find_program_address(&[state::TICKET_SEED, k.coin.as_ref(), &ROUND_HINT.with(|r| *r.borrow()).to_le_bytes(), proposer.as_ref()], &pid()).0
+}
+thread_local! { static ROUND_HINT: RefCell<u64> = const { RefCell::new(1) }; }
+
+fn propose_with(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, p: Pubkey, data: Vec<u8>) -> Instruction {
+    let ticket = ticket_pda(k, &p, proposer);
+    Instruction::new_with_bytes(
+        pid(),
+        &data,
+        vec![
+            AccountMeta::new(*proposer, true),
+            AccountMeta::new(k.coin, false),
+            AccountMeta::new(p, false),
+            AccountMeta::new_readonly(k.mint, false),
+            AccountMeta::new_readonly(*proposer_token, false),
+            AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
+            AccountMeta::new(ticket, false),
+        ],
+    )
+}
+
+fn vote_pda(k: &Coin, round: u64, voter: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[state::VOTE_SEED, k.coin.as_ref(), &round.to_le_bytes(), voter.as_ref()], &pid())
+}
+
+fn vote_ix(k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey) -> Instruction {
+    let (vote, vb) = vote_pda(k, round, voter);
+    Instruction::new_with_bytes(
+        pid(),
+        &[tag::VOTE, vb],
+        vec![
+            AccountMeta::new(*voter, true),
+            AccountMeta::new_readonly(k.coin, false),
+            AccountMeta::new(*proposal, false),
+            AccountMeta::new_readonly(*voter_token, false),
+            AccountMeta::new(vote, false),
+            AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
+        ],
+    )
+}
+
+/// recount over (proposal, [(voter, voter_token)]) groups.
+fn recount_ix(k: &Coin, round: u64, groups: &[(Pubkey, Vec<(Pubkey, Pubkey)>)]) -> Instruction {
+    let mut metas = vec![AccountMeta::new_readonly(k.coin, false)];
+    for (p, votes) in groups {
+        metas.push(AccountMeta::new(*p, false));
+        for (voter, tok) in votes {
+            metas.push(AccountMeta::new(vote_pda(k, round, voter).0, false));
+            metas.push(AccountMeta::new_readonly(*tok, false));
+        }
+    }
+    Instruction::new_with_bytes(pid(), &[tag::RECOUNT], metas)
+}
+
+fn settle_ix(k: &Coin, proposals: &[Pubkey]) -> Instruction {
+    let mut metas = vec![
+        AccountMeta::new(k.coin, false),
+        AccountMeta::new_readonly(k.mint, false),
+        AccountMeta::new(k.metadata, false),
+        AccountMeta::new_readonly(ata(&k.coin, &wsol()), false),
+        AccountMeta::new_readonly(meta_program(), false),
+        AccountMeta::new_readonly(pk(&consts::MEMO_PROGRAM), false),
+    ];
+    metas.extend(proposals.iter().map(|p| AccountMeta::new(*p, false)));
+    Instruction::new_with_bytes(pid(), &[tag::SETTLE], metas)
+}
+
+fn close_vote_ix(k: &Coin, round: u64, voter: &Pubkey, proposal: &Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        pid(),
+        &[tag::REFUND],
+        vec![
+            AccountMeta::new(*voter, false),
+            AccountMeta::new_readonly(k.coin, false),
+            AccountMeta::new(*proposal, false),
+            AccountMeta::new(vote_pda(k, round, voter).0, false),
+        ],
+    )
+}
+
+fn close_proposal_ix(k: &Coin, proposer: &Pubkey, p: &Pubkey, round: u64) -> Instruction {
+    let ticket = Pubkey::find_program_address(&[state::TICKET_SEED, k.coin.as_ref(), &round.to_le_bytes(), proposer.as_ref()], &pid()).0;
+    Instruction::new_with_bytes(
+        pid(),
+        &[tag::CLOSE_PROPOSAL],
+        vec![AccountMeta::new(*proposer, false), AccountMeta::new_readonly(k.coin, false), AccountMeta::new(*p, false), AccountMeta::new(ticket, false)],
+    )
+}
+
+/// The coin's book for pool asset 0 (wSOL): RESERVED_BY or POT_BY.
+fn book0(c: &Ctx, k: &Coin, base: usize) -> u64 {
+    state::read_u64(&get(c, &k.coin).data, state::slot(base, 0))
+}
+
+fn claim_ix(k: &Coin, round: u64, voter: &Pubkey, voter_wsol: &Pubkey, proposal: &Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        pid(),
+        &[tag::CLAIM_REWARD],
+        vec![
+            AccountMeta::new(*voter, false),
+            AccountMeta::new(k.coin, false),
+            AccountMeta::new(*proposal, false),
+            AccountMeta::new(vote_pda(k, round, voter).0, false),
+            AccountMeta::new(ata(&k.coin, &wsol()), false),
+            AccountMeta::new(*voter_wsol, false),
+            AccountMeta::new_readonly(wsol(), false),
+            AccountMeta::new_readonly(token_program(), false),
+        ],
+    )
+}
+
+/// Moves `amount` whole tokens between two token accounts (as a wallet transfer would).
+fn shift(c: &Ctx, from: &Pubkey, to: &Pubkey, amount: u64) {
+    let mut a = get(c, from);
+    let mut b = get(c, to);
+    let x = state::read_u64(&a.data, 64..72) - amount * TOKENS;
+    let y = state::read_u64(&b.data, 64..72) + amount * TOKENS;
+    state::write_u64(&mut a.data, 64..72, x);
+    state::write_u64(&mut b.data, 64..72, y);
+    put(c, *from, a);
+    put(c, *to, b);
+}
+
+fn total_of(c: &Ctx, p: &Pubkey) -> u64 {
+    state::read_u64(&get(c, p).data, state::proposal::TOTAL) / TOKENS
+}
+
+/// The native mint (wSOL), as SPL Token keeps it.
+fn put_wsol_mint(c: &Ctx) {
+    let mut d = vec![0u8; 82];
+    d[44] = 9;
+    d[45] = 1;
+    put(c, wsol(), Account { lamports: SOL, data: d, owner: token_program(), executable: false, rent_epoch: 0 });
+}
+
+fn repool_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, target: &Pubkey) -> (Instruction, Pubkey) {
+    let (p, pb) = proposal_pda(k, round, index);
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_REPOOL];
+    data.extend(target.as_ref());
+    data.extend([9u8; 32]);
+    let mut ix = propose_with(k, proposer, proposer_token, p, data);
+    ix.accounts.push(AccountMeta::new_readonly(asset_pda(target), false));
+    (ix, p)
+}
+
+fn metadata_name_symbol(c: &Ctx, k: &Coin) -> (String, String) {
+    let d = get(c, &k.metadata).data;
+    let nl = u32::from_le_bytes(d[65..69].try_into().unwrap()) as usize;
+    let name = String::from_utf8_lossy(&d[69..69 + nl]).trim_end_matches('\0').to_string();
+    let o = 69 + nl;
+    let sl = u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+    let symbol = String::from_utf8_lossy(&d[o + 4..o + 4 + sl]).trim_end_matches('\0').to_string();
+    (name, symbol)
+}
+
+fn ok(r: &InstructionResult, what: &str) {
+    assert_eq!(r.program_result, PR::Success, "{what} failed: {:?}", r.program_result);
+    println!("{what}: {} CU", r.compute_units_consumed);
+}
+
+#[test]
+fn launch_mints_supply_and_mutable_metadata() {
+    let c = ctx();
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"https://mutare.fun/m/trump.json");
+    ok(&r, "launch");
+    let mint = get(&c, &k.mint).data;
+    assert_eq!(&mint[0..4], &[0, 0, 0, 0], "mint authority must be revoked");
+    assert_eq!(state::read_u64(&mint, 36..44), consts::SUPPLY);
+    assert_eq!(&mint[46..50], &[0, 0, 0, 0], "no freeze authority");
+    assert_eq!(amount_of(&c, &ata(&k.dev, &k.mint)), consts::SUPPLY);
+    let md = get(&c, &k.metadata);
+    assert_eq!(md.owner, meta_program());
+    assert_eq!(&md.data[1..33], k.coin.as_ref(), "the coin PDA is the update authority");
+    assert_eq!(metadata_name_symbol(&c, &k), ("Trump".into(), "TRUMP".into()));
+    let coin = get(&c, &k.coin).data;
+    assert_eq!(coin[0], state::COIN_DISC);
+    assert_eq!(&coin[state::coin::CREATOR], k.dev.as_ref());
+}
+
+#[test]
+fn register_checks_the_pool() {
+    let c = ctx();
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let stranger = Pubkey::new_unique();
+    let (bad, bad_vault) = fake_pool(&c, &k, &stranger, consts::SUPPLY);
+    assert_eq!(c.process_instruction(&register_ix(&k, &bad, &bad_vault)).program_result, custom(mutare_program::error::MutareError::InvalidPool));
+    let (thin, thin_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 2);
+    assert_eq!(c.process_instruction(&register_ix(&k, &thin, &thin_vault)).program_result, custom(mutare_program::error::MutareError::PoolUnderfunded));
+    // A pool on other terms (here: no launch tax) is refused.
+    let (cheap, cheap_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    let mut acc = get(&c, &cheap);
+    acc.data[consts::damm_pool::FEE_CLIFF].copy_from_slice(&10_000_000u64.to_le_bytes());
+    put(&c, cheap, acc);
+    assert_eq!(c.process_instruction(&register_ix(&k, &cheap, &cheap_vault)).program_result, custom(mutare_program::error::MutareError::BadLaunchTerms));
+    // The dev may keep up to 5% (the tax-free dev buy), not more.
+    let (greedy, greedy_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 100 * 94);
+    assert_eq!(c.process_instruction(&register_ix(&k, &greedy, &greedy_vault)).program_result, custom(mutare_program::error::MutareError::PoolUnderfunded));
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 100 * 96);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool (dev kept 4%)");
+    assert_eq!(&get(&c, &k.coin).data[state::coin::POOL], pool.as_ref());
+    assert_eq!(c.process_instruction(&register_ix(&k, &pool, &a_vault)).program_result, custom(mutare_program::error::MutareError::AlreadyRegistered));
+}
+
+#[test]
+fn full_rename_round_then_a_failed_round() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"https://mutare.fun/m/trump.json");
+    ok(&r, "launch");
+
+    // Voting needs a registered pool.
+    let (a, a_tok) = holder(&c, &k, 30_000_000);
+    let (b, b_tok) = holder(&c, &k, 25_000_000);
+    let (d, d_tok) = holder(&c, &k, 25_000_000);
+    let (ix, _) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotRegistered));
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+
+    // Only wallets holding at least 10,000 tokens can propose.
+    let (nobody, nobody_tok) = holder(&c, &k, 0);
+    let (ix, _) = propose_ix(&k, &nobody, &nobody_tok, 1, 0, b"Nope", b"NOPE");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder));
+    let (small, small_tok) = holder(&c, &k, 9_999);
+    let (ix, _) = propose_ix(&k, &small, &small_tok, 1, 0, b"Nope", b"NOPE");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder), "9,999 tokens is not enough");
+
+    // Round 1: two proposals.
+    let (ix, p0) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose #0");
+    let (ix, _) = propose_ix(&k, &a, &a_tok, 1, 1, b"Again", b"AGAIN");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::AlreadyProposed), "one proposal per wallet per round");
+    let (ix, p1) = propose_ix(&k, &b, &b_tok, 1, 1, b"Trump Media", b"DJT");
+    ok(&c.process_instruction(&ix), "propose #1");
+
+    // Votes are wallet balances; nothing leaves the wallet. MAGA: a 30M + d 25M = 5.5% of supply; DJT: b 25M.
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p1)), "vote b");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &d, &d_tok, &p0)), "vote d");
+    assert_eq!(amount_of(&c, &a_tok), 30_000_000 * TOKENS, "the voter keeps their tokens");
+    assert_eq!(total_of(&c, &p0), 55_000_000);
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p1)).program_result, custom(E::AlreadyVoted), "one proposal per wallet per round");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "a votes again (refresh)");
+    assert_eq!(total_of(&c, &p0), 55_000_000, "a refresh does not double the vote");
+
+    // Not before the round ends, nor during the check window; votes can't be closed while it runs.
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::RoundRunning));
+    assert_eq!(c.process_instruction(&close_vote_ix(&k, 1, &b, &p1)).program_result, custom(E::NotRefundable));
+    warp(&mut c, consts::ROUND_SECS);
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p1)).program_result, custom(E::RoundEnded));
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::Checking));
+    warp(&mut c, consts::CHECK_SECS);
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0])).program_result, custom(E::MissingProposals), "every proposal of the round");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p1, p0])).program_result, custom(E::MissingProposals), "in order");
+
+    // 2 SOL of fees are waiting in the coin's wSOL account: they become MAGA's voter reward.
+    let fee = ata(&k.coin, &wsol());
+    put(&c, fee, token_account(&wsol(), &k.coin, 2 * SOL, true));
+    ok(&c.process_instruction(&settle_ix(&k, &[p0, p1])), "settle (passes)");
+    assert_eq!(state::read_u64(&get(&c, &k.mint).data, 36..44), consts::SUPPLY, "nothing is burned");
+    assert_eq!(metadata_name_symbol(&c, &k), ("Make America".into(), "MAGA".into()));
+    assert_eq!(book0(&c, &k, state::coin::RESERVED_BY), 2 * SOL);
+    assert_eq!(c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])).program_result, custom(E::NoRound), "no recount after settle");
+
+    // Winners share the reward 30:25; losers just close their vote records.
+    let a_wsol = ata(&a, &wsol());
+    let d_wsol = ata(&d, &wsol());
+    put(&c, a_wsol, token_account(&wsol(), &a, 0, true));
+    put(&c, d_wsol, token_account(&wsol(), &d, 0, true));
+    assert_eq!(c.process_instruction(&close_vote_ix(&k, 1, &a, &p0)).program_result, custom(E::NotRefundable));
+    assert_eq!(c.process_instruction(&claim_ix(&k, 1, &b, &ata(&b, &wsol()), &p1)).program_result, custom(E::InvalidAccount));
+    ok(&c.process_instruction(&claim_ix(&k, 1, &a, &a_wsol, &p0)), "claim a");
+    ok(&c.process_instruction(&claim_ix(&k, 1, &d, &d_wsol, &p0)), "claim d");
+    assert_eq!(amount_of(&c, &a_wsol), 2 * SOL * 30 / 55);
+    assert_eq!(amount_of(&c, &d_wsol), 2 * SOL * 25 / 55);
+    assert_eq!(book0(&c, &k, state::coin::RESERVED_BY), 0, "the rounding dust is released when the last winner claims");
+    assert_eq!(c.process_instruction(&close_proposal_ix(&k, &b, &p1, 1)).program_result, custom(E::NotRefundable), "not while a vote record is open");
+    ok(&c.process_instruction(&close_vote_ix(&k, 1, &b, &p1)), "close b's vote");
+    assert_eq!(get(&c, &vote_pda(&k, 1, &b).0).lamports, 0, "vote record closed");
+
+    // Cooldown, then round 2 fails (below 5%).
+    let (ix, _) = propose_ix(&k, &b, &b_tok, 2, 0, b"Trump Media", b"DJT");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::Cooldown));
+    warp(&mut c, consts::COOLDOWN_SECS);
+    let (ix, q0) = propose_ix(&k, &b, &b_tok, 2, 0, b"Trump Media", b"DJT");
+    ok(&c.process_instruction(&ix), "propose round 2");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote round 2 (2.5%)");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle (fails)");
+    assert_eq!(metadata_name_symbol(&c, &k).1, "MAGA");
+    ok(&c.process_instruction(&close_vote_ix(&k, 2, &b, &q0)), "close round-2 vote");
+
+    // Rent back to proposers: a winning proposal stays as history; losers close.
+    ok(&c.process_instruction(&close_proposal_ix(&k, &a, &p0, 1)), "close a winning proposal's ticket");
+    assert!(get(&c, &p0).lamports > 0, "a winning proposal stays as history");
+    let b_before = get(&c, &b).lamports;
+    ok(&c.process_instruction(&close_proposal_ix(&k, &b, &p1, 1)), "close losing proposal");
+    assert_eq!(get(&c, &p1).lamports, 0);
+    assert!(get(&c, &b).lamports > b_before);
+    ok(&c.process_instruction(&close_proposal_ix(&k, &b, &q0, 2)), "close round-2 proposal");
+    let _ = store(&c);
+}
+
+#[test]
+fn recount_stops_one_bag_voting_from_two_wallets() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 30_000_000);
+    let (b, b_tok) = holder(&c, &k, 0);
+    let (h, h_tok) = holder(&c, &k, 10_000);
+    let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+
+    // a votes with 30M, sends them to b, b votes with the same 30M: 60M on paper.
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b (same tokens)");
+    assert_eq!(total_of(&c, &p0), 60_000_000);
+
+    // The recount reads both wallets: a holds nothing now, so a's vote drops to 0.
+    warp(&mut c, consts::ROUND_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "recount");
+    assert_eq!(total_of(&c, &p0), 30_000_000);
+
+    // Moving them back to a doesn't revive a's vote (a recount never raises one), and lowers b's on the next pass.
+    shift(&c, &b_tok, &a_tok, 30_000_000);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "recount again");
+    assert_eq!(total_of(&c, &p0), 0, "the hopping bag counts for nothing");
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)).program_result, custom(E::RoundEnded), "no re-vote after the round");
+
+    // A sold or closed token account counts 0; the wrong token account is refused.
+    assert_eq!(
+        c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, b_tok)])])).program_result,
+        custom(E::InvalidAccount)
+    );
+    warp(&mut c, consts::CHECK_SECS);
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle (fails: 0%)");
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP");
+}
+
+#[test]
+fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    assert_eq!(&get(&c, &k.coin).data[state::coin::QUOTE], wsol().as_ref(), "pools start against wSOL");
+    let stock = stock();
+    let (a, a_tok) = holder(&c, &k, 60_000_000);
+    let (b, b_tok) = holder(&c, &k, 50_000_000);
+
+    // Only listed assets, and not the current one.
+    let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &Pubkey::new_unique());
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+    let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+
+    // 6% is enough for a rename but not for a pool move.
+    let (ix, p0) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
+    ok(&c.process_instruction(&ix), "propose pool move");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 6%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 6% (fails)");
+    assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_NONE);
+
+    // 11% passes: the coin enters the move.
+    let (ix, q0) = repool_propose_ix(&k, &a, &a_tok, 2, 0, &stock);
+    ok(&c.process_instruction(&ix), "propose pool move again");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &a, &a_tok, &q0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote b");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    let fee = ata(&k.coin, &wsol());
+    put(&c, fee, token_account(&wsol(), &k.coin, SOL, true));
+    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 11% (passes)");
+    let coin = get(&c, &k.coin).data;
+    assert_eq!(coin[state::coin::MOVE_STAGE], state::MOVE_PASSED);
+    assert_eq!(&coin[state::coin::MOVE_TO], stock.as_ref());
+    assert_eq!(state::read_u64(&get(&c, &k.mint).data, 36..44), consts::SUPPLY, "nothing is burned");
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP", "a pool move does not rename");
+    assert_eq!(&get(&c, &q0).data[state::proposal::REWARD_MINT], wsol().as_ref());
+
+    // No new proposals mid-move; winners can still claim their SOL.
+    warp(&mut c, consts::REPOOL_COOLDOWN_SECS);
+    let (e, e_tok) = holder(&c, &k, 20_000);
+    let (ix, _) = propose_ix(&k, &e, &e_tok, 3, 0, b"Too Soon", b"SOON");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::MoveInProgress));
+    let a_wsol = ata(&a, &wsol());
+    put(&c, a_wsol, token_account(&wsol(), &a, 0, true));
+    ok(&c.process_instruction(&claim_ix(&k, 2, &a, &a_wsol, &q0)), "claim pool-move reward");
+    assert_eq!(amount_of(&c, &a_wsol), SOL * 60 / 110);
+
+    // The move's steps are the crank's only, and only in order.
+    let swap = |signer: &Pubkey| {
+        let agent = Pubkey::find_program_address(&[state::AGENT_SEED, k.mint.as_ref()], &pid()).0;
+        Instruction::new_with_bytes(
+            pid(),
+            &[&[tag::REPOOL_SWAP][..], &1_000u64.to_le_bytes()].concat(),
+            vec![
+                AccountMeta::new(*signer, true),
+                AccountMeta::new(k.coin, false),
+                AccountMeta::new_readonly(agent, false),
+                AccountMeta::new(ata(&agent, &wsol()), false),
+                AccountMeta::new(ata(signer, &wsol()), false),
+                AccountMeta::new_readonly(wsol(), false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new(ata(signer, &stock), false),
+                AccountMeta::new(ata(&agent, &stock), false),
+                AccountMeta::new_readonly(stock, false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(Pubkey::new_unique(), false),
+                AccountMeta::new_readonly(Pubkey::new_unique(), false),
+                AccountMeta::new_readonly(asset_pda(&wsol()), false),
+                AccountMeta::new_readonly(asset_pda(&stock), false),
+            ],
+        )
+    };
+    assert_eq!(c.process_instruction(&swap(&Pubkey::new_unique())).program_result, custom(E::NotCrank));
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(SOL));
+    assert_eq!(c.process_instruction(&airdrop_ix(&k, &crank, &[(a, 1)])).program_result, custom(E::MoveInProgress), "no airdrop mid-move");
+    assert_eq!(c.process_instruction(&swap(&pk(&consts::CRANK))).program_result, custom(E::WrongMoveStage), "swap before withdraw");
+}
+
+#[test]
+fn dev_buy_stays_in_the_dev_wallet_capped_at_five_percent() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    // 6% kept by the dev: refused. 4%: fine, and the tokens stay in the dev's own wallet.
+    let (greedy, greedy_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 100 * 94);
+    assert_eq!(c.process_instruction(&register_ix(&k, &greedy, &greedy_vault)).program_result, custom(E::PoolUnderfunded));
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 100 * 96);
+    let r = c.process_instruction(&register_ix(&k, &pool, &a_vault));
+    ok(&r, "register_pool (dev bought 4%)");
+    assert_eq!(amount_of(&c, &ata(&k.dev, &k.mint)), consts::SUPPLY / 100 * 4, "the dev buy is in the dev's wallet");
+}
+
+/// A Pyth receiver PriceUpdateV2 (Full verification) for `feed`, published now.
+fn put_price(c: &Ctx, at: Pubkey, feed: [u8; 32], price: i64, expo: i32, published: i64) {
+    let mut d = vec![0u8; 134];
+    d[..8].copy_from_slice(&consts::PRICE_UPDATE_DISCRIMINATOR);
+    d[40] = 1;
+    d[41..73].copy_from_slice(&feed);
+    d[73..81].copy_from_slice(&price.to_le_bytes());
+    d[81..89].copy_from_slice(&((price as u64) / 1000).to_le_bytes());
+    d[89..93].copy_from_slice(&expo.to_le_bytes());
+    d[93..101].copy_from_slice(&published.to_le_bytes());
+    put(c, at, Account { lamports: SOL, data: d, owner: pk(&consts::PYTH_RECEIVER), executable: false, rent_epoch: 0 });
+}
+
+#[test]
+fn pool_move_swap_is_priced_by_pyth() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    put_wsol_mint(&c);
+    let stock = stock();
+    let mut sm = vec![0u8; 82];
+    sm[44] = 6;
+    sm[45] = 1;
+    put(&c, stock, Account { lamports: SOL, data: sm, owner: token_program(), executable: false, rent_epoch: 0 });
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    // Put the coin at "withdrawn, moving to the stock" with 2 SOL in its agent.
+    let mut coin = get(&c, &k.coin);
+    coin.data[state::coin::MOVE_STAGE] = state::MOVE_WITHDRAWN;
+    coin.data[state::coin::MOVE_TO].copy_from_slice(stock.as_ref());
+    put(&c, k.coin, coin);
+    let agent = Pubkey::find_program_address(&[state::AGENT_SEED, k.mint.as_ref()], &pid()).0;
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(10 * SOL));
+    put(&c, ata(&agent, &wsol()), token_account(&wsol(), &agent, 2 * SOL, true));
+    put(&c, ata(&crank, &wsol()), token_account(&wsol(), &crank, 0, true));
+    put(&c, ata(&crank, &stock), token_account(&stock, &crank, 1_000_000_000, false));
+    put(&c, ata(&agent, &stock), token_account(&stock, &agent, 0, false));
+    // SOL $68.60, the stock $1.00.
+    let now = c.mollusk.sysvars.clock.unix_timestamp;
+    let (sol_feed, stock_feed) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_price(&c, sol_feed, SOL_FEED, 6_860_000_000, -8, now);
+    put_price(&c, stock_feed, STOCK_FEED, 100_000_000, -8, now);
+    let swap = |amount: u64, old_feed: Pubkey, new_feed: Pubkey| {
+        Instruction::new_with_bytes(
+            pid(),
+            &[&[tag::REPOOL_SWAP][..], &amount.to_le_bytes()].concat(),
+            vec![
+                AccountMeta::new(crank, true),
+                AccountMeta::new(k.coin, false),
+                AccountMeta::new_readonly(agent, false),
+                AccountMeta::new(ata(&agent, &wsol()), false),
+                AccountMeta::new(ata(&crank, &wsol()), false),
+                AccountMeta::new_readonly(wsol(), false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new(ata(&crank, &stock), false),
+                AccountMeta::new(ata(&agent, &stock), false),
+                AccountMeta::new_readonly(stock, false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(old_feed, false),
+                AccountMeta::new_readonly(new_feed, false),
+                AccountMeta::new_readonly(asset_pda(&wsol()), false),
+                AccountMeta::new_readonly(asset_pda(&stock), false),
+            ],
+        )
+    };
+    // 2 SOL = $137.20. Paying $100 of stock is refused; the feeds must be the right assets'; $136 (within 2%) passes.
+    assert_eq!(c.process_instruction(&swap(100_000_000, sol_feed, stock_feed)).program_result, custom(E::UnfairSwap));
+    assert_eq!(c.process_instruction(&swap(137_200_000, stock_feed, sol_feed)).program_result, custom(E::BadPrice));
+    let stale = Pubkey::new_unique();
+    put_price(&c, stale, SOL_FEED, 6_860_000_000, -8, now - consts::MAX_PRICE_AGE_SECS - 1);
+    assert_eq!(c.process_instruction(&swap(137_200_000, stale, stock_feed)).program_result, custom(E::BadPrice));
+    ok(&c.process_instruction(&swap(136_000_000, sol_feed, stock_feed)), "fair swap (oracle-checked)");
+    assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_SWAPPED);
+    assert_eq!(amount_of(&c, &ata(&agent, &stock)), 136_000_000);
+}
+
+fn fees_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, fee_to: u8) -> (Instruction, Pubkey) {
+    let (p, pb) = proposal_pda(k, round, index);
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_FEES, fee_to];
+    data.extend([5u8; 32]);
+    (propose_with(k, proposer, proposer_token, p, data), p)
+}
+
+fn set_pot(c: &Ctx, k: &Coin, pot: u64) {
+    let mut a = get(c, &k.coin);
+    state::write_u64(&mut a.data, state::slot(state::coin::POT_BY, 0), pot);
+    a.data[state::book_asset(0)].copy_from_slice(wsol().as_ref()); // slot 0 belongs to wSOL
+    put(c, k.coin, a);
+}
+
+fn airdrop_ix(k: &Coin, crank: &Pubkey, to: &[(Pubkey, u64)]) -> Instruction {
+    let temp = Pubkey::find_program_address(&[state::AIRDROP_SEED, k.mint.as_ref(), b"wsol"], &pid()).0;
+    let unwrap = Pubkey::find_program_address(&[state::AIRDROP_SEED, k.mint.as_ref()], &pid()).0;
+    let mut metas = vec![
+        AccountMeta::new(*crank, true),
+        AccountMeta::new(k.coin, false),
+        AccountMeta::new(ata(&k.coin, &wsol()), false),
+        AccountMeta::new_readonly(wsol(), false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
+        AccountMeta::new(temp, false),
+        AccountMeta::new(unwrap, false),
+    ];
+    let mut data = vec![tag::AIRDROP];
+    for (w, a) in to {
+        metas.push(AccountMeta::new(*w, false));
+        data.extend(a.to_le_bytes());
+    }
+    Instruction::new_with_bytes(pid(), &data, metas)
+}
+
+#[test]
+fn fee_direction_vote_and_holder_airdrop() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch (fees to all holders)");
+    assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_HOLDERS);
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+
+    // Holders airdrop: 3 SOL waiting in the pot, paid as native SOL to wallets; never more than the pot.
+    let fee = ata(&k.coin, &wsol());
+    put(&c, fee, token_account(&wsol(), &k.coin, 5 * SOL, true));
+    set_pot(&c, &k, 3 * SOL);
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(10 * SOL));
+    let (h1, h2) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put(&c, h1, sol_account(0));
+    put(&c, h2, sol_account(SOL));
+    assert_eq!(c.process_instruction(&airdrop_ix(&k, &Pubkey::new_unique(), &[(h1, SOL)])).program_result, custom(E::NotCrank));
+    assert_eq!(c.process_instruction(&airdrop_ix(&k, &crank, &[(h1, 2 * SOL), (h2, 2 * SOL)])).program_result, custom(E::OverPot));
+    let broke = Pubkey::new_unique();
+    put(&c, broke, sol_account(0));
+    ok(&c.process_instruction(&airdrop_ix(&k, &crank, &[(broke, 1_000)])), "airdrop to an empty wallet below rent (skipped, not failed)");
+    assert_eq!(get(&c, &broke).lamports, 0);
+    assert_eq!(book0(&c, &k, state::coin::POT_BY), 3 * SOL, "the skipped share stays in the pot");
+    let crank_before = get(&c, &crank).lamports;
+    ok(&c.process_instruction(&airdrop_ix(&k, &crank, &[(h1, 2 * SOL), (h2, SOL)])), "airdrop");
+    assert_eq!(get(&c, &h1).lamports, 2 * SOL);
+    assert_eq!(get(&c, &h2).lamports, 2 * SOL);
+    assert_eq!(amount_of(&c, &fee), 2 * SOL, "the pot left the fee account; the rest stays for voters");
+    assert_eq!(book0(&c, &k, state::coin::POT_BY), 0);
+    assert_eq!(get(&c, &crank).lamports, crank_before, "the crank's rent for the unwrap came back");
+
+    // A fee-direction vote: not the current one; passes at 5%.
+    let (a, a_tok) = holder(&c, &k, 40_000_000);
+    let (b, b_tok) = holder(&c, &k, 30_000_000);
+    let (ix, _) = fees_propose_ix(&k, &a, &a_tok, 1, 0, state::FEE_HOLDERS);
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidFeeDirection));
+    let (ix, _) = fees_propose_ix(&k, &a, &a_tok, 1, 0, 9);
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidFeeDirection));
+    let (ix, p0) = fees_propose_ix(&k, &a, &a_tok, 1, 0, state::FEE_BURN);
+    ok(&c.process_instruction(&ix), "propose: fees to buyback and burn");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 4%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 4% (fails)");
+    assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_HOLDERS);
+    warp(&mut c, consts::COOLDOWN_SECS);
+    let (ix, q0) = fees_propose_ix(&k, &a, &a_tok, 2, 0, state::FEE_BURN);
+    ok(&c.process_instruction(&ix), "propose again");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &a, &a_tok, &q0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote b");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 7% (passes)");
+    assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_BURN);
+    set_pot(&c, &k, SOL);
+    assert_eq!(c.process_instruction(&airdrop_ix(&k, &crank, &[(h1, SOL)])).program_result, custom(E::InvalidFeeDirection), "no airdrop once fees go to burn");
+}
+
+/// `start_sqrt_price` as the program computes it (30 SOL of market cap, converted with the asset's reference price).
+fn start_for(ref_price: u128, decimals: u8) -> u128 {
+    let per_unit = ref_price as f64 / 1e6 / 10f64.powi(decimals as i32);
+    ((consts::START_MCAP_LAMPORTS as f64 / consts::SUPPLY as f64 / per_unit).sqrt() * 18_446_744_073_709_551_616.0) as u128
+}
+
+#[test]
+fn asset_list_and_a_launch_against_a_prestock() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    // A PreStock-like asset: plain mint, 6 decimals, no Pyth feed (launch only).
+    let pre = Pubkey::new_unique();
+    let mut pm = vec![0u8; 82];
+    pm[44] = 6;
+    pm[45] = 1;
+    put(&c, pre, Account { lamports: SOL, data: pm, owner: token_program(), executable: false, rent_epoch: 0 });
+    let (rec, bump) = Pubkey::find_program_address(&[state::ASSET_SEED, pre.as_ref()], &pid());
+    let add = |admin: Pubkey| {
+        let mut data = vec![tag::ADD_ASSET, bump];
+        data.extend([0u8; 32]);
+        data.extend(s(b"OPENAI"));
+        Instruction::new_with_bytes(
+            pid(),
+            &data,
+            vec![
+                AccountMeta::new(admin, true),
+                AccountMeta::new(rec, false),
+                AccountMeta::new_readonly(pre, false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
+            ],
+        )
+    };
+    let stranger = Pubkey::new_unique();
+    put(&c, stranger, sol_account(SOL));
+    assert_eq!(c.process_instruction(&add(stranger)).program_result, custom(E::NotAdmin), "only the admin lists assets");
+    let admin = pk(&consts::ADMIN);
+    put(&c, admin, sol_account(SOL));
+    ok(&c.process_instruction(&add(admin)), "admin lists OPENAI");
+    let d = get(&c, &rec).data;
+    assert_eq!((d[state::asset::ENABLED], d[state::asset::DECIMALS]), (1, 6));
+
+    // The crank sets its reference price: 1 OPENAI = 2 SOL.
+    let price: u128 = 2_000_000_000 * 1_000_000;
+    let set_price = |signer: Pubkey, p: u128| {
+        Instruction::new_with_bytes(
+            pid(),
+            &[&[tag::SET_ASSET_PRICE][..], &p.to_le_bytes()].concat(),
+            vec![AccountMeta::new_readonly(signer, true), AccountMeta::new(rec, false)],
+        )
+    };
+    assert_eq!(c.process_instruction(&set_price(stranger, price)).program_result, custom(E::NotCrank));
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(SOL));
+    ok(&c.process_instruction(&set_price(crank, price)), "crank sets the reference price");
+
+    // A launch against it: the start price must be 30 SOL of market cap in OPENAI (within 5%).
+    let want = start_for(price, 6);
+    let (k, r) = launch(&c, b"Pre", b"PRE", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool_q(&c, &k, &k.coin, consts::SUPPLY, &pre, want * 110 / 100);
+    assert_eq!(c.process_instruction(&register_ix_q(&k, &pool, &a_vault, &pre)).program_result, custom(E::BadLaunchTerms), "start price 21% off");
+    let (pool, a_vault) = fake_pool_q(&c, &k, &k.coin, consts::SUPPLY, &pre, want * 1001 / 1000);
+    assert_eq!(c.process_instruction(&register_ix_q(&k, &pool, &a_vault, &wsol())).program_result, custom(E::InvalidPoolAsset), "the record must be the pool's quote");
+    ok(&c.process_instruction(&register_ix_q(&k, &pool, &a_vault, &pre)), "register against OPENAI");
+    let coin = get(&c, &k.coin).data;
+    assert_eq!(&coin[state::coin::QUOTE], pre.as_ref());
+    assert_eq!(coin[state::coin::QUOTE_MOVABLE], 0, "no Pyth feed: launch only");
+
+    // Its pool can't be voted away (no oracle to price the move), and nothing can be moved INTO it.
+    let (a, a_tok) = holder(&c, &k, 60_000_000);
+    let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+    let (k2, r) = launch(&c, b"Sol", b"SOLC", b"");
+    ok(&r, "launch against SOL");
+    let (pool2, v2) = fake_pool(&c, &k2, &k2.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k2, &pool2, &v2)), "register against SOL");
+    assert_eq!(get(&c, &k2.coin).data[state::coin::QUOTE_MOVABLE], 1);
+    let (b, b_tok) = holder(&c, &k2, 60_000_000);
+    let (ix, _) = repool_propose_ix(&k2, &b, &b_tok, 1, 0, &pre);
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+
+    // A stale reference price stops new launches against it; a disabled asset too.
+    warp(&mut c, consts::MAX_REF_PRICE_AGE_SECS + 1);
+    let (k3, r) = launch(&c, b"Late", b"LATE", b"");
+    ok(&r, "launch");
+    let (pool3, v3) = fake_pool_q(&c, &k3, &k3.coin, consts::SUPPLY, &pre, want);
+    assert_eq!(c.process_instruction(&register_ix_q(&k3, &pool3, &v3, &pre)).program_result, custom(E::BadPrice), "stale reference price");
+    ok(&c.process_instruction(&set_price(crank, price)), "fresh price");
+    let disable = Instruction::new_with_bytes(
+        pid(),
+        &[&[tag::SET_ASSET, 0][..], &[0u8; 32][..]].concat(),
+        vec![AccountMeta::new_readonly(admin, true), AccountMeta::new(rec, false)],
+    );
+    ok(&c.process_instruction(&disable), "admin disables OPENAI");
+    assert_eq!(c.process_instruction(&register_ix_q(&k3, &pool3, &v3, &pre)).program_result, custom(E::InvalidPoolAsset), "disabled");
+}

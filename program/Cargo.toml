@@ -1,0 +1,36 @@
+[package]
+name = "mutare-program"
+version = "0.1.0"
+edition.workspace = true
+description = "Mutare: coins whose name and pool their holders change by burning votes"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mutare_program"
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+bpf-entrypoint = []
+no-entrypoint = []
+devnet = []          # devnet program id, treasury and short rounds (see consts.rs)
+mainnet = []         # mainnet program id MUTAREePj.., crank, treasury, real round lengths
+
+[dependencies]
+pinocchio = { workspace = true, features = ["cpi", "account-resize"] }
+pinocchio-system = { workspace = true }
+solana-address = { workspace = true }
+solana-program-error = { workspace = true }
+thiserror = { workspace = true }
+
+[lints.rust.unexpected_cfgs]
+level = "allow"
+check-cfg = ['cfg(target_os, values("solana"))']
+
+[dev-dependencies]
+mollusk-svm = "0.17.1"
+solana-account = "5"
+solana-instruction = "4"
+solana-pubkey = { version = "4.2", features = ["curve25519"] }
+solana-sdk-ids = "3"

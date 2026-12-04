@@ -1,0 +1,38 @@
+[package]
+name = "mutare-winternitz"
+version = "0.1.0"
+edition.workspace = true
+description = "Mutare's Winternitz vault: a quantum-resistant lamports vault (WOTS with a checksum)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mutare_winternitz"
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+mainnet = []         # mainnet program id MUTAREJyK.. (default = the devnet id)
+bpf-entrypoint = []
+
+[dependencies]
+pinocchio = { workspace = true, features = ["cpi"] }
+pinocchio-system = { workspace = true }
+solana-address = { workspace = true }
+
+# Off-chain (tests, clients linking the crate) there is no keccak syscall.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+sha3 = "0.10"
+
+[lints.rust.unexpected_cfgs]
+level = "allow"
+check-cfg = ['cfg(target_os, values("solana"))']
+
+[dev-dependencies]
+mollusk-svm = "0.17.1"
+solana-account = "5"
+solana-instruction = "4"
+solana-pubkey = { version = "4.2", features = ["curve25519"] }
+solana-sdk-ids = "3"
+solana-program-error = "3.0"
+rand = "0.8"

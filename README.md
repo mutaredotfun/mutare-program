@@ -1,0 +1,91 @@
+# Mutare program
+
+The on-chain programs behind [mutare.fun](https://mutare.fun): a Solana launchpad where a coin's holders vote with
+their balance to change three things about it: its **name** (metadata), where its **fees go**, and which asset its
+**pool** is paired with. Pools are on **Meteora DAMM v2**.
+
+| | |
+|---|---|
+| Mutare program (mainnet) | `MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65` |
+| Winternitz vault program (mainnet) | `MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H` |
+| Framework | [pinocchio](https://github.com/anza-xyz/pinocchio) (no Anchor) |
+| Verified build | [OtterSec: Mutare](https://verify.osec.io/status/MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65), [OtterSec: Winternitz](https://verify.osec.io/status/MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H) |
+| Security | internal review rounds; no third-party audit yet |
+
+## How it works
+
+- **Launch.** A coin is 1,000,000,000 tokens (6 decimals), minted once; the mint authority is then revoked. Its
+  pool opens on DAMM v2 against any enabled pair asset (SOL, stablecoins, other crypto, tokenized stocks) at a
+  30 SOL starting market cap, converted with the asset's reference price. The launch block pays a 99% tax, the 1%
+  floor applies from the next block. The dev may buy up to 5% tax-free in the launch transaction.
+- **The coin PDA** (`["coin", mint]`) is the Metaplex update authority and the owner of the pool's liquidity
+  position. No person can rename a coin or touch its liquidity.
+- **Proposals and votes.** A holder with at least 10,000 tokens proposes a new name, a fee direction or a pool move.
+  Votes are the voter's token balance; nothing leaves the wallet. After a round, votes are recounted against the
+  wallets and can only go down (tokens sold or moved after voting stop counting). A proposal passes at
+  **5%** of supply (rename, fee direction) or **10%** (pool move).
+- **Rounds.** One hour to vote, five minutes of recounts, then 6 hours of rest after a rename or fee change and 24
+  hours after a pool move.
+- **Fees.** Of the pool's fees: 20% to the platform treasury, 60% to the coin's chosen direction (the dev, buyback
+  and burn, or all holders), 20% to the voters of the coin's next passed change.
+- **Pool moves.** The crank withdraws the liquidity, swaps it into the new asset at a fresh Pyth price (bounded:
+  at most 2% short of the oracle value, prices at most 60 s old), and opens the new pool; any unused remainder above
+  1% refuses the move.
+- **Pair assets.** An on-chain list (`["asset", mint]`), managed by the admin; reference prices refreshed by the
+  crank. Pool moves only between assets with a Pyth feed. Tokenized stocks' share multiplier (Token-2022 scaled UI
+  amount) is applied.
+
+| Tag | Instruction | Who |
+|---|---|---|
+| 0 | `launch` | anyone |
+| 1 | `register_pool` | anyone, in the launch transaction |
+| 2 | `propose` | a holder with 10,000+ tokens |
+| 3 | `vote` | holders |
+| 4 | `settle` | anyone, after the round |
+| 5 | `refund` | anyone (closes a losing vote, rent to the voter) |
+| 6 | `claim_reward` | voters |
+| 7 | `collect_fees` | anyone |
+| 8-10 | `repool_withdraw` / `repool_swap` / `repool_create` | crank |
+| 12 | `close_proposal` | anyone |
+| 13 | `recount` | anyone |
+| 14 | `airdrop` | crank |
+| 15 | `buyback` | crank |
+| 16 | `migrate` | anyone (grows older coin accounts) |
+| 17-18 | `add_asset` / `set_asset` | admin |
+| 19 | `set_asset_price` | crank |
+
+Meteora DAMM v2, Metaplex, Pyth and SPL instructions are encoded by hand from their published layouts; no
+third-party program code is vendored.
+
+## Winternitz vault
+
+`winternitz/` is a quantum-resistant lamports vault, based on Dean Little's Solana Winternitz Vault (MIT) with one
+fix: a **checksum**. Plain Winternitz without it lets anyone who sees a signature forge another for any message whose
+digest digits are all smaller. Every spend reveals the key, so each split or close moves the rest to a new vault.
+
+## Build and test
+
+Linux / WSL with the Solana CLI:
+
+```bash
+bash scripts/build.sh            # devnet build + the Mollusk test suites
+bash scripts/build.sh mainnet    # the mainnet build
+```
+
+## Verify the deployed programs
+
+The deployed programs are the verifiable (Docker) builds of this repository:
+
+```bash
+solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
+  --library-name mutare_program -- --features bpf-entrypoint,mainnet
+solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
+  --library-name mutare_winternitz -- --features bpf-entrypoint,mainnet
+
+solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # ecd83d514fb519f8ffb1241fd11cca0bed746e6ef9f9535b6611f8873b92103d
+solana-verify get-program-hash MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H   # 57b47de2c9ff31a91fefe510d68f25b5f1ee67dfe7c73945bfafb3231c9222f1
+```
+
+## License
+
+MIT
