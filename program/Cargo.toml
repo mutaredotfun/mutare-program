@@ -2,7 +2,7 @@
 name = "mutare-program"
 version = "0.1.0"
 edition.workspace = true
-description = "Mutare: coins whose name and pool their holders change by burning votes"
+description = "Mutare: coins whose name, fee direction and pool their holders change by vote"
 license = "MIT"
 publish = false
 
