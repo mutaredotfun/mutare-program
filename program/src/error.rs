@@ -80,6 +80,8 @@ pub enum MutareError {
     BooksFull = 6036,
     #[error("only the admin may change the asset list")]
     NotAdmin = 6037,
+    #[error("this coin was paired with that asset before: a pool move can only go to a new pair")]
+    PairUsedBefore = 6038,
 }
 
 impl From<MutareError> for ProgramError {

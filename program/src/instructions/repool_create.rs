@@ -5,18 +5,25 @@
 //! a price that does not match what was withdrawn and swapped leaves one side behind. Leftover coins are burned. The
 //! crank lends the agent the rent and gets back whatever is left of it. The move is then complete.
 //!
+//! The new pool keeps the OLD pool's shape: its lower price bound sits in the same proportion to its opening price
+//! as the old pool's did (a launch pool's liquidity only starts at the launch price). With the same coins and the
+//! swapped pair asset, the coin then opens at the same value in the new asset. A full-range pool would take the same
+//! amounts at a far lower price (every coin in the pool sellable at any price) and wipe out the holders.
+//!
 //! Accounts: 0 crank [signer, writable], 1 coin [writable], 2 agent [writable], 3 position NFT mint [signer, writable],
 //!           4 position NFT account [writable], 5 DAMM v2 pool authority, 6 new pool [writable], 7 position [writable],
 //!           8 mint [writable], 9 new asset mint, 10 token A vault [writable], 11 token B vault [writable],
 //!           12 agent's coin account [writable], 13 agent's new-asset account [writable], 14 token program,
 //!           15 new asset token program, 16 Token-2022 program, 17 system program, 18 DAMM v2 event authority,
-//!           19 DAMM v2 program, 20 SPL Memo program, then (mode 1 only) a public DAMM v2 config, then optionally token badge A and token
+//!           19 DAMM v2 program, 20 SPL Memo program, 21 the old pool (the coin's current pool, emptied by the
+//!           withdraw), then (mode 1 only) a public DAMM v2 config, then optionally token badge A and token
 //!           badge B (for Token-2022 assets), then optionally the old and new assets' records (the memo names them by
 //!           their symbols).
 //! Data:     sqrt_price u128 (Q64.64), liquidity u128, mode u8: 0 = a customizable pool (one per pair: used the first
-//!           time a coin is paired with an asset), 1 = a pool from a public DAMM v2 config (for a pair the coin had
-//!           before, whose customizable pool already exists). The config must be public, full price range, collect
-//!           fees in token B only, and charge at most REPOOL_MAX_CONFIG_FEE.
+//!           time a coin is paired with an asset; `propose` refuses a move to a pair the coin had before), 1 = a pool
+//!           from a public DAMM v2 config, ONLY as a way out when someone else created the pair's customizable pool
+//!           after the vote passed (a config pool is full range, so it re-prices the coin). The config must be public,
+//!           full price range, collect fees in token B only, and charge at most REPOOL_MAX_CONFIG_FEE.
 
 use pinocchio::{
     cpi::{invoke_signed_with_bounds, Signer},
@@ -37,11 +44,11 @@ const PARAMS_LEN: usize = 27 + 3 + 1 + 16 + 16 + 1 + 16 + 16 + 3;
 
 pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::log("Instruction: PoolMoveCreate");
-    if accounts.len() < 21 {
+    if accounts.len() < 22 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let (fixed, rest) = accounts.split_at_mut(21);
-    let [crank, coin, agent, nft_mint, nft_account, pool_authority, pool, position, mint, new_mint, a_vault, b_vault, agent_base, agent_new, token, new_program, token22, system, event_authority, damm, memo_program] =
+    let (fixed, rest) = accounts.split_at_mut(22);
+    let [crank, coin, agent, nft_mint, nft_account, pool_authority, pool, position, mint, new_mint, a_vault, b_vault, agent_base, agent_new, token, new_program, token22, system, event_authority, damm, memo_program, old_pool] =
         fixed
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -87,6 +94,22 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if let Some(cfg) = config {
         check_config(cfg)?;
     }
+    // The old pool's shape: its lower price bound relative to its price (both sqrt, Q64.64). Removing all liquidity
+    // does not move a DAMM pool's price.
+    if coin.try_borrow()?[state::coin::POOL] != *old_pool.address().as_array() || !old_pool.owned_by(&consts::DAMM_V2) || old_pool.data_len() < damm_pool::LEN {
+        return Err(MutareError::InvalidPool.into());
+    }
+    let (old_min, old_price) = {
+        let p = old_pool.try_borrow()?;
+        (u128::from_le_bytes(p[damm_pool::SQRT_MIN_PRICE].try_into().unwrap()), u128::from_le_bytes(p[damm_pool::SQRT_PRICE].try_into().unwrap()))
+    };
+    if old_price == 0 || old_min > old_price {
+        return Err(MutareError::InvalidPool.into());
+    }
+    let sqrt_min = new_lower_bound(sqrt_price, old_min, old_price);
+    if sqrt_min >= sqrt_price {
+        return Err(MutareError::BadNewPool.into());
+    }
 
     let base_before = util::token_account(agent_base)?.2;
     let new_before = util::token_account(agent_new)?.2;
@@ -97,14 +120,14 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mut d = [0u8; 8 + PARAMS_LEN];
     let len = match config {
         None => {
-            // initialize_customizable_pool: flat 1% fee, full price range, fees in token B (the new asset), live now.
+            // initialize_customizable_pool: flat 1% fee, the old pool's shape, fees in token B (the new asset), live now.
             d[..8].copy_from_slice(&consts::DAMM_INIT_CUSTOMIZABLE);
             let mut o = 8;
             d[o..o + 8].copy_from_slice(&consts::REPOOL_FEE_NUMERATOR.to_le_bytes()); // cliff fee; no periods, no reduction
             o += 26;
             d[o] = 0; // base fee mode: time scheduler (static: zero periods)
             o += 1 + 3 + 1; // compounding fee bps 0, padding 0, dynamic fee None
-            d[o..o + 16].copy_from_slice(&consts::MIN_SQRT_PRICE.to_le_bytes());
+            d[o..o + 16].copy_from_slice(&sqrt_min.to_le_bytes());
             o += 16;
             d[o..o + 16].copy_from_slice(&consts::MAX_SQRT_PRICE.to_le_bytes());
             o += 16 + 1; // has_alpha_vault false
@@ -221,6 +244,13 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let n = state::read_u32(&c, state::coin::POOL_MOVES) + 1;
     state::write_u32(&mut c, state::coin::POOL_MOVES, n);
     Ok(())
+}
+
+/// The new pool's lower sqrt price bound: `sqrt_price` scaled by the old pool's min/price ratio, never below DAMM's
+/// minimum. (f64: the ratio needs no more than 53 bits; the crank computes the same expression.)
+pub fn new_lower_bound(sqrt_price: u128, old_min: u128, old_price: u128) -> u128 {
+    let b = (sqrt_price as f64 * (old_min as f64 / old_price as f64)) as u128;
+    b.max(consts::MIN_SQRT_PRICE)
 }
 
 /// A public DAMM v2 config, static, full price range, fees in token B only, base fee at most REPOOL_MAX_CONFIG_FEE.

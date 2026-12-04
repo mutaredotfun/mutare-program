@@ -381,7 +381,14 @@ fn repool_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round
     data.extend([9u8; 32]);
     let mut ix = propose_with(k, proposer, proposer_token, p, data);
     ix.accounts.push(AccountMeta::new_readonly(asset_pda(target), false));
+    ix.accounts.push(AccountMeta::new_readonly(cpool_pda(&k.mint, target), false));
     (ix, p)
+}
+
+/// DAMM v2's customizable pool address of a pair (one per pair).
+fn cpool_pda(a: &Pubkey, b: &Pubkey) -> Pubkey {
+    let (hi, lo) = if a.to_bytes() > b.to_bytes() { (a, b) } else { (b, a) };
+    Pubkey::find_program_address(&[b"cpool", hi.as_ref(), lo.as_ref()], &pk(&consts::DAMM_V2)).0
 }
 
 fn metadata_name_symbol(c: &Ctx, k: &Coin) -> (String, String) {
@@ -605,6 +612,18 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
     let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+
+    // Never back to a pair the coin had: its customizable pool exists (a second one is impossible, and a full-range
+    // pool would re-price the coin far down). The wrong address is refused too.
+    let used = cpool_pda(&k.mint, &stock);
+    put(&c, used, Account { lamports: SOL, data: vec![0u8; 1112], owner: pk(&consts::DAMM_V2), executable: false, rent_epoch: 0 });
+    let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::PairUsedBefore));
+    put(&c, used, Account { lamports: 0, data: vec![], owner: Pubkey::default(), executable: false, rent_epoch: 0 });
+    let (mut ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
+    let last = ix.accounts.len() - 1;
+    ix.accounts[last] = AccountMeta::new_readonly(Pubkey::new_unique(), false);
+    assert!(c.process_instruction(&ix).program_result.is_err(), "a made-up pool address is refused");
 
     // 6% is enough for a rename but not for a pool move.
     let (ix, p0) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
@@ -957,4 +976,23 @@ fn asset_list_and_a_launch_against_a_prestock() {
     );
     ok(&c.process_instruction(&disable), "admin disables OPENAI");
     assert_eq!(c.process_instruction(&register_ix_q(&k3, &pool3, &v3, &pre)).program_result, custom(E::InvalidPoolAsset), "disabled");
+}
+
+/// A moved pool keeps the old pool's shape: its lower bound sits in the same proportion to its price, so the same
+/// amounts open at the same value (a full-range pool would take them at a far lower price).
+#[test]
+fn moved_pool_keeps_the_old_pool_shape() {
+    use mutare_program::instructions::repool_create::new_lower_bound;
+    // a launch pool: lower bound at the launch price, price 4x higher after buys (sqrt 2x)
+    let old_min = consts::START_SQRT_PRICE;
+    let old_price = consts::START_SQRT_PRICE * 2;
+    // the new asset is worth 1/70 of the old per base unit: new sqrt price ~ old / sqrt(70)
+    let new_price = (old_price as f64 / 70f64.sqrt()) as u128;
+    let b = new_lower_bound(new_price, old_min, old_price);
+    let ratio = b as f64 / new_price as f64;
+    assert!((ratio - 0.5).abs() < 1e-12, "same min/price ratio, got {ratio}");
+    // and never below DAMM's minimum
+    assert_eq!(new_lower_bound(consts::MIN_SQRT_PRICE * 2, 1, 1_000_000), consts::MIN_SQRT_PRICE);
+    // a full-range old pool stays (effectively) full range
+    assert!(new_lower_bound(old_price, consts::MIN_SQRT_PRICE, old_price) <= consts::MIN_SQRT_PRICE * 2);
 }

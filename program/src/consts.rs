@@ -172,6 +172,7 @@ pub mod damm_pool {
     pub const FEE_REDUCTION: core::ops::Range<usize> = 32..40;
     pub const SQRT_MIN_PRICE: core::ops::Range<usize> = 424..440;
     pub const SQRT_MAX_PRICE: core::ops::Range<usize> = 440..456;
+    pub const SQRT_PRICE: core::ops::Range<usize> = 456..472;
     pub const ACTIVATION_TYPE: usize = 480;
     pub const COLLECT_FEE_MODE: usize = 484;
 }
