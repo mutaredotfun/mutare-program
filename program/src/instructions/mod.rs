@@ -8,6 +8,7 @@ pub mod register_pool;
 pub mod repool_create;
 pub mod repool_swap;
 pub mod repool_withdraw;
+pub mod repool_cancel;
 pub mod settle;
 pub mod vote;
 pub mod recount;

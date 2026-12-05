@@ -268,7 +268,9 @@ impl CoinSigner {
 
 /// Loads a proposal of `coin` and returns (round, index, vault address).
 pub fn proposal_of(proposal: &AccountView, coin: &Address) -> Result<(u64, u32), ProgramError> {
-    check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN)?;
+    if check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN).is_err() {
+        check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN_V1)?;
+    }
     let d = proposal.try_borrow()?;
     if state::read_32(&d, state::proposal::COIN) != *coin.as_array() {
         return Err(MutareError::InvalidAccount.into());
@@ -367,6 +369,64 @@ pub fn pyth_price(feed: &AccountView, feed_id: &[u8; 32]) -> Result<(i64, i32), 
 }
 
 /// Only the launchpad's crank may run the steps of a pool move.
+/// A pool move step: the crank any time; any signer once `after` seconds have passed since the move passed (the move
+/// set COOLDOWN_UNTIL = passed + REPOOL_COOLDOWN_SECS).
+pub fn check_mover(caller: &AccountView, coin: &AccountView, after: i64) -> ProgramResult {
+    if !caller.is_signer() {
+        return Err(MutareError::NotCrank.into());
+    }
+    if caller.address() == &consts::CRANK {
+        return Ok(());
+    }
+    let passed = state::read_i64(&coin.try_borrow()?, state::coin::COOLDOWN_UNTIL) - consts::REPOOL_COOLDOWN_SECS;
+    if now()? < passed + after {
+        return Err(MutareError::NotCrank.into());
+    }
+    Ok(())
+}
+/// Like `set_book`, but a full book is not an error: Ok(false), nothing written (the amount simply stays unbooked in
+/// the fee account, where the next winning round's reward finds it).
+pub fn try_set_book(coin: &mut AccountView, base: usize, asset: &Address, v: u64) -> Result<bool, ProgramError> {
+    match set_book(coin, base, asset, v) {
+        Ok(()) => Ok(true),
+        Err(ProgramError::Custom(c)) if c == MutareError::BooksFull as u32 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The DAMM v2 customizable pool of (mint, target) must not exist: a pool move opens exactly that pool.
+pub fn pair_unused(cpool: &AccountView, mint: &Address, target: &[u8; 32]) -> ProgramResult {
+    let m = *mint.as_array();
+    let (hi, lo) = if m > *target { (m, *target) } else { (*target, m) };
+    let (want, _) = Address::find_program_address(&[b"cpool", &hi, &lo], &consts::DAMM_V2);
+    expect(cpool, &want)?;
+    if cpool.lamports() > 0 || cpool.data_len() > 0 {
+        return Err(MutareError::PairUsedBefore.into());
+    }
+    Ok(())
+}
+
+/// A pool move is one transaction: the withdraw must be followed, in the same transaction, by this program's
+/// `repool_create` of the same coin (and so its swap in between: the create needs the SWAPPED stage). The coin's
+/// liquidity is never left in the agent, and the emptied old pool's price never matters.
+pub fn move_is_atomic(sysvar_ixs: &AccountView, coin: &Address) -> ProgramResult {
+    use pinocchio::sysvars::instructions::{Instructions, INSTRUCTIONS_ID};
+    expect(sysvar_ixs, &INSTRUCTIONS_ID)?;
+    let ixs = Instructions::try_from(&*sysvar_ixs)?;
+    let here = ixs.load_current_index() as usize;
+    for i in here + 1..ixs.num_instructions() {
+        let ix = ixs.load_instruction_at(i)?;
+        if ix.get_program_id() == &crate::ID
+            && ix.get_instruction_data().first() == Some(&crate::tag::REPOOL_CREATE)
+            && ix.num_account_metas() > 1
+            && ix.get_instruction_account_at(1)?.key == *coin
+        {
+            return Ok(());
+        }
+    }
+    Err(MutareError::MoveNotAtomic.into())
+}
+
 pub fn check_crank(crank: &AccountView) -> ProgramResult {
     if !crank.is_signer() || crank.address() != &consts::CRANK {
         return Err(MutareError::NotCrank.into());
@@ -395,6 +455,16 @@ impl AgentSigner {
 
 pub fn now() -> Result<i64, ProgramError> {
     Ok(Clock::get()?.unix_timestamp)
+}
+pub fn slot() -> Result<u64, ProgramError> {
+    Ok(Clock::get()?.slot)
+}
+/// A proposal of a round that is still open: one made with the vote-check fields (not a pre-upgrade one).
+pub fn check_current(proposal: &AccountView) -> ProgramResult {
+    if proposal.data_len() != state::PROPOSAL_LEN {
+        return Err(MutareError::InvalidAccount.into());
+    }
+    Ok(())
 }
 
 /// Moves all lamports to `to` and closes `account`.

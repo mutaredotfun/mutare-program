@@ -21,6 +21,13 @@
 //!    `repool_swap` (old asset for new, at the crank's market quote), `repool_create` (a new DAMM v2 pool owned by the
 //!    coin, refused unless it took nearly all of both sides).
 
+/// A public memo's text, prefixed "Mutare: ".
+macro_rules! brand {
+    ($s:literal) => {
+        concat!("Mutare: ", $s)
+    };
+}
+
 pub mod consts;
 pub mod cpi;
 pub mod error;
@@ -56,6 +63,7 @@ pub mod tag {
     pub const ADD_ASSET: u8 = 17;
     pub const SET_ASSET: u8 = 18;
     pub const SET_ASSET_PRICE: u8 = 19;
+    pub const REPOOL_CANCEL: u8 = 20;
 }
 
 #[cfg(all(feature = "bpf-entrypoint", not(feature = "no-entrypoint")))]
@@ -88,6 +96,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], i
         tag::ADD_ASSET => instructions::asset::add(accounts, data),
         tag::SET_ASSET => instructions::asset::set(accounts, data),
         tag::SET_ASSET_PRICE => instructions::asset::set_price(accounts, data),
+        tag::REPOOL_CANCEL => instructions::repool_cancel::process(accounts, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

@@ -124,7 +124,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::memo(
         memo_program,
         &format!(
-            "Mutare: this token's fees bought back and burned {} tokens ({}% of the supply), as its holders directed.",
+            brand!("this token's fees bought back and burned {} tokens ({}% of the supply), as its holders directed."),
             util::tokens(all),
             util::pct(all, supply + all)
         ),

@@ -6,8 +6,10 @@
 //!           4 proposer's token account of the coin, 5 system program, 6 the proposer's ticket for this round [writable]
 //!           (`["ticket", coin, round, proposer]`: one proposal per wallet per round),
 //!           7 (pool move only) the target asset's record (`["asset", target]`), 8 (pool move only) the DAMM v2
-//!           customizable pool address of the pair (`["cpool", max(mint, target), min(mint, target)]`): it must not exist
-//!           (no moving back to an asset the coin was paired with before).
+//!           customizable pool address of the pair (`["cpool", max(mint, target), min(mint, target)]`): it must not exist.
+//!           A pool move only ever opens a concentrated pool in the coin's shape (its pair's one customizable pool): a
+//!           pair the coin had before, or whose pool someone created, can't be moved to (a full-range pool would cut
+//!           what holders can sell out for).
 //!           No fee: the proposer only pays the proposal's rent, returned by `close_proposal`.
 //! Data:     proposal_bump u8, kind u8, then
 //!           kind 0 (new name): name, symbol, uri (u8 len + bytes each), content_hash [32]
@@ -49,16 +51,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         if !a.enabled || a.feed.is_none() {
             return Err(MutareError::InvalidPoolAsset.into());
         }
-        // Only to an asset the coin has never been paired with: DAMM allows one customizable pool per pair, and a
-        // second visit could only open a full-range pool, which would re-price the coin far down.
-        let cpool = rest.get(1).ok_or(ProgramError::NotEnoughAccountKeys)?;
-        let m = *mint.address().as_array();
-        let (hi, lo) = if m > target { (m, target) } else { (target, m) };
-        let (want, _) = pinocchio::Address::find_program_address(&[b"cpool", &hi, &lo], &consts::DAMM_V2);
-        util::expect(cpool, &want)?;
-        if cpool.lamports() > 0 || cpool.data_len() > 0 {
-            return Err(MutareError::PairUsedBefore.into());
-        }
+        util::pair_unused(rest.get(1).ok_or(ProgramError::NotEnoughAccountKeys)?, mint.address(), &target)?;
     }
     util::expect(system, &consts::SYSTEM_PROGRAM)?;
     let (mint_addr, _) = util::coin_of(coin)?;

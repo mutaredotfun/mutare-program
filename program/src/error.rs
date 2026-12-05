@@ -30,7 +30,7 @@ pub enum MutareError {
     NoRound = 6011,
     #[error("this round already holds the most proposals allowed")]
     TooManyProposals = 6012,
-    #[error("only a wallet holding at least 10,000 of the coin can propose")]
+    #[error("only a wallet holding at least 0.1% of the supply (1,000,000 tokens) can propose")]
     NotHolder = 6013,
     #[error("the proposal is not open for votes")]
     ProposalClosed = 6014,
@@ -82,6 +82,12 @@ pub enum MutareError {
     NotAdmin = 6037,
     #[error("this coin was paired with that asset before: a pool move can only go to a new pair")]
     PairUsedBefore = 6038,
+    #[error("the pool's liquidity is not all in the coin's own position")]
+    PoolNotCoins = 6039,
+    #[error("not every vote was re-checked against its wallet in this slot: recount them in the settle's slot")]
+    NotRechecked = 6040,
+    #[error("a pool move's withdraw, swap and new pool must be in one transaction")]
+    MoveNotAtomic = 6041,
 }
 
 impl From<MutareError> for ProgramError {

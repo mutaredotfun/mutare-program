@@ -16,14 +16,15 @@
 //!           12 agent's coin account [writable], 13 agent's new-asset account [writable], 14 token program,
 //!           15 new asset token program, 16 Token-2022 program, 17 system program, 18 DAMM v2 event authority,
 //!           19 DAMM v2 program, 20 SPL Memo program, 21 the old pool (the coin's current pool, emptied by the
-//!           withdraw), then (mode 1 only) a public DAMM v2 config, then optionally token badge A and token
+//!           withdraw), then optionally token badge A and token
 //!           badge B (for Token-2022 assets), then optionally the old and new assets' records (the memo names them by
 //!           their symbols).
-//! Data:     sqrt_price u128 (Q64.64), liquidity u128, mode u8: 0 = a customizable pool (one per pair: used the first
-//!           time a coin is paired with an asset; `propose` refuses a move to a pair the coin had before), 1 = a pool
-//!           from a public DAMM v2 config, ONLY as a way out when someone else created the pair's customizable pool
-//!           after the vote passed (a config pool is full range, so it re-prices the coin). The config must be public,
-//!           full price range, collect fees in token B only, and charge at most REPOOL_MAX_CONFIG_FEE.
+//! Data:     sqrt_price u128 (Q64.64), liquidity u128, mode u8: 0 = the pair's customizable pool in the old pool's
+//!           shape (the only mode: 1, a full-range config pool, is retired - it cut holders' exit liquidity).
+//!
+//! The opening price is not the crank's choice: it must be (within REPOOL_PRICE_TOLERANCE_BPS) the price at which
+//! the old pool's shape takes exactly what the agent holds, s^2 = Y / (X (1 - r)), r the shape `repool_withdraw`
+//! saved, and the pool must use both sides (minus REPOOL_MAX_LEFTOVER_BPS).
 
 use pinocchio::{
     cpi::{invoke_signed_with_bounds, Signer},
@@ -60,17 +61,17 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::done(data, off)?;
     let (config, badges): (Option<&AccountView>, &[AccountView]) = match mode {
         0 => (None, &rest[..]),
-        1 => {
-            let (c, b) = rest.split_first().ok_or(ProgramError::NotEnoughAccountKeys)?;
-            (Some(c), b)
-        }
+        // mode 1 (a full-range config pool) is retired: at the same price it keeps only a sliver of the coins and
+        // cuts what holders can sell out for roughly in half (mainnet test 2026-12-05). A move that can't open the
+        // coin's concentrated pool is refused at the withdraw and cancelled instead.
+        1 => return Err(MutareError::BadNewPool.into()),
         _ => return Err(MutareError::InvalidInstructionData.into()),
     };
     // Badges are DAMM accounts (or empty PDAs); asset records (owned by this program) come after them.
     let n_badges = badges.iter().take_while(|b| !b.owned_by(&crate::ID)).count();
     let badges = if n_badges >= 2 { &badges[..2] } else { &badges[..0] };
-    util::check_crank(crank)?;
     let (mint_addr, _) = util::coin_of(coin)?;
+    util::check_mover(crank, coin, consts::MOVE_OPEN_SECS)?;
     let target = {
         let c = coin.try_borrow()?;
         if c[state::coin::MOVE_STAGE] != state::MOVE_SWAPPED {
@@ -94,25 +95,37 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if let Some(cfg) = config {
         check_config(cfg)?;
     }
-    // The old pool's shape: its lower price bound relative to its price (both sqrt, Q64.64). Removing all liquidity
-    // does not move a DAMM pool's price.
     if coin.try_borrow()?[state::coin::POOL] != *old_pool.address().as_array() || !old_pool.owned_by(&consts::DAMM_V2) || old_pool.data_len() < damm_pool::LEN {
         return Err(MutareError::InvalidPool.into());
     }
-    let (old_min, old_price) = {
+    // The old pool's shape (lower sqrt bound / sqrt price), as `repool_withdraw` saved it; a move withdrawn by an
+    // older build has none saved and reads the old pool.
+    let saved = state::read_u32(&coin.try_borrow()?, state::coin::MOVE_SHAPE);
+    let r = if saved > 0 {
+        saved as f64 / 4_294_967_296.0
+    } else {
         let p = old_pool.try_borrow()?;
-        (u128::from_le_bytes(p[damm_pool::SQRT_MIN_PRICE].try_into().unwrap()), u128::from_le_bytes(p[damm_pool::SQRT_PRICE].try_into().unwrap()))
+        let (old_min, old_price) = (state::read_u128(&p, damm_pool::SQRT_MIN_PRICE), state::read_u128(&p, damm_pool::SQRT_PRICE));
+        if old_price == 0 || old_min > old_price {
+            return Err(MutareError::InvalidPool.into());
+        }
+        old_min as f64 / old_price as f64
     };
-    if old_price == 0 || old_min > old_price {
-        return Err(MutareError::InvalidPool.into());
-    }
-    let sqrt_min = new_lower_bound(sqrt_price, old_min, old_price);
-    if sqrt_min >= sqrt_price {
+    let sqrt_min = new_lower_bound(sqrt_price, r);
+    if sqrt_min >= sqrt_price || r >= 1.0 {
         return Err(MutareError::BadNewPool.into());
     }
 
     let base_before = util::token_account(agent_base)?.2;
     let new_before = util::token_account(agent_new)?.2;
+    // The opening price that takes what the agent holds in the old shape: s = 2^64 sqrt(Y / (X (1 - r))).
+    if base_before == 0 || new_before == 0 {
+        return Err(MutareError::BadNewPool.into());
+    }
+    let want = ((new_before as f64 / base_before as f64) / (1.0 - r)).sqrt() * 18_446_744_073_709_551_616.0;
+    if ((sqrt_price as f64) - want).abs() * 10_000.0 > want * consts::REPOOL_PRICE_TOLERANCE_BPS as f64 {
+        return Err(MutareError::BadNewPool.into());
+    }
 
     // The agent pays the new pool's rent with lamports the crank lends it.
     pinocchio_system::instructions::Transfer { from: crank, to: agent, lamports: consts::REPOOL_RENT_LAMPORTS }.invoke()?;
@@ -205,7 +218,9 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let base_left = util::token_account(agent_base)?.2;
     let new_left = util::token_account(agent_new)?.2;
     let too_much = |left: u64, before: u64| (left as u128) * 10_000 > (before as u128) * consts::REPOOL_MAX_LEFTOVER_BPS as u128;
-    if too_much(base_left, base_before) || too_much(new_left, new_before) {
+    // Mode 1 (full range at the same price) needs only about X (1 - r) of the coins: up to X r more may stay (burned).
+    let spare = if config.is_some() { (base_before as f64 * r) as u64 } else { 0 };
+    if too_much(base_left.saturating_sub(spare), base_before) || too_much(new_left, new_before) {
         return Err(MutareError::BadNewPool.into());
     }
     if base_left > 0 {
@@ -225,7 +240,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::memo(
         memo_program,
         &format!(
-            "Mutare: by holder vote, this token's liquidity moved from its {} pool {} to a new {} pool {} ({} tokens + the swapped {}).",
+            brand!("by holder vote, this token's liquidity moved from its {} pool {} to a new {} pool {} ({} tokens + the swapped {})."),
             util::named(&old_quote, rest),
             old_pool,
             util::named(&target, rest),
@@ -241,15 +256,16 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     c[state::coin::QUOTE_MOVABLE] = 1; // a pool move only targets assets with a Pyth feed
     c[state::coin::MOVE_TO].copy_from_slice(&[0u8; 32]);
     c[state::coin::MOVE_STAGE] = state::MOVE_NONE;
+    c[state::coin::MOVE_SHAPE].fill(0);
     let n = state::read_u32(&c, state::coin::POOL_MOVES) + 1;
     state::write_u32(&mut c, state::coin::POOL_MOVES, n);
     Ok(())
 }
 
-/// The new pool's lower sqrt price bound: `sqrt_price` scaled by the old pool's min/price ratio, never below DAMM's
-/// minimum. (f64: the ratio needs no more than 53 bits; the crank computes the same expression.)
-pub fn new_lower_bound(sqrt_price: u128, old_min: u128, old_price: u128) -> u128 {
-    let b = (sqrt_price as f64 * (old_min as f64 / old_price as f64)) as u128;
+/// The new pool's lower sqrt price bound: `sqrt_price` scaled by the old pool's shape r (lower bound / price, sqrt),
+/// never below DAMM's minimum. (f64; the crank computes the same expression.)
+pub fn new_lower_bound(sqrt_price: u128, r: f64) -> u128 {
+    let b = (sqrt_price as f64 * r) as u128;
     b.max(consts::MIN_SQRT_PRICE)
 }
 

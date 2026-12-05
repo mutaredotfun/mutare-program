@@ -95,6 +95,11 @@ fn store(c: &Ctx) -> Rc<RefCell<HashMap<Pubkey, Account>>> {
 }
 fn warp(c: &mut Ctx, secs: i64) {
     c.mollusk.sysvars.clock.unix_timestamp += secs;
+    c.mollusk.sysvars.clock.slot += (secs.max(1) as u64) * 5 / 2; // ~400 ms slots
+}
+/// One slot later, same second.
+fn next_slot(c: &mut Ctx) {
+    c.mollusk.sysvars.clock.slot += 1;
 }
 
 fn sol_account(lamports: u64) -> Account {
@@ -187,9 +192,30 @@ fn fake_pool_q(c: &Ctx, k: &Coin, creator: &Pubkey, in_pool: u64, quote: &Pubkey
     d[consts::damm_pool::ACTIVATION_TYPE] = 0;
     // What DAMM's pool creation leaves the dev: the supply minus what the pool took.
     put(c, ata(&k.dev, &k.mint), token_account(&k.mint, &k.dev, consts::SUPPLY.saturating_sub(in_pool), false));
+    // DAMM's pool creation: the liquidity holding `in_pool` tokens from the start price up, all in the creator's position.
+    d[consts::damm_pool::SQRT_PRICE].copy_from_slice(&start.to_le_bytes());
+    let liquidity = in_pool as u128 * start;
+    d[consts::damm_pool::LIQUIDITY].copy_from_slice(&liquidity.to_le_bytes());
     put(c, pool, Account { lamports: SOL, data: d, owner: pk(&consts::DAMM_V2), executable: false, rent_epoch: 0 });
     put(c, a_vault, token_account(&k.mint, &pk(&consts::DAMM_POOL_AUTHORITY), in_pool, false));
+    let (position, nft_account) = fake_position(c, &pool, creator, liquidity);
+    POSITIONS.with(|m| m.borrow_mut().insert(pool, (position, nft_account)));
     (pool, a_vault)
+}
+thread_local! { static POSITIONS: RefCell<HashMap<Pubkey, (Pubkey, Pubkey)>> = RefCell::new(HashMap::new()); }
+/// A DAMM v2 position of `pool` with `liquidity`, its NFT (Token-2022) held by `owner`.
+fn fake_position(c: &Ctx, pool: &Pubkey, owner: &Pubkey, liquidity: u128) -> (Pubkey, Pubkey) {
+    let (position, nft_mint, nft_account) = (Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique());
+    let mut q = vec![0u8; 408];
+    q[..8].copy_from_slice(&consts::DAMM_POSITION_DISCRIMINATOR);
+    q[consts::damm_position::POOL].copy_from_slice(pool.as_ref());
+    q[consts::damm_position::NFT_MINT].copy_from_slice(nft_mint.as_ref());
+    q[consts::damm_position::UNLOCKED_LIQUIDITY].copy_from_slice(&liquidity.to_le_bytes());
+    put(c, position, Account { lamports: SOL, data: q, owner: pk(&consts::DAMM_V2), executable: false, rent_epoch: 0 });
+    let mut nft = token_account(&nft_mint, owner, 1, false);
+    nft.owner = pk(&consts::TOKEN_2022_PROGRAM);
+    put(c, nft_account, nft);
+    (position, nft_account)
 }
 
 fn register_ix(k: &Coin, pool: &Pubkey, a_vault: &Pubkey) -> Instruction {
@@ -205,6 +231,8 @@ fn register_ix_q(k: &Coin, pool: &Pubkey, a_vault: &Pubkey, quote: &Pubkey) -> I
             AccountMeta::new_readonly(*a_vault, false),
             AccountMeta::new_readonly(pk(&consts::MEMO_PROGRAM), false),
             AccountMeta::new_readonly(asset_pda(quote), false),
+            AccountMeta::new_readonly(POSITIONS.with(|m| m.borrow()[pool].0), false),
+            AccountMeta::new_readonly(POSITIONS.with(|m| m.borrow()[pool].1), false),
         ],
     )
 }
@@ -467,13 +495,13 @@ fn full_rename_round_then_a_failed_round() {
     let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
     ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
 
-    // Only wallets holding at least 10,000 tokens can propose.
+    // Only wallets holding at least 0.1% of the supply (1,000,000 tokens) can propose.
     let (nobody, nobody_tok) = holder(&c, &k, 0);
     let (ix, _) = propose_ix(&k, &nobody, &nobody_tok, 1, 0, b"Nope", b"NOPE");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder));
-    let (small, small_tok) = holder(&c, &k, 9_999);
+    let (small, small_tok) = holder(&c, &k, 999_999);
     let (ix, _) = propose_ix(&k, &small, &small_tok, 1, 0, b"Nope", b"NOPE");
-    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder), "9,999 tokens is not enough");
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder), "999,999 tokens (just under 0.1%) is not enough");
 
     // Round 1: two proposals.
     let (ix, p0) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
@@ -506,6 +534,14 @@ fn full_rename_round_then_a_failed_round() {
     // 2 SOL of fees are waiting in the coin's wSOL account: they become MAGA's voter reward.
     let fee = ata(&k.coin, &wsol());
     put(&c, fee, token_account(&wsol(), &k.coin, 2 * SOL, true));
+    // Every vote must be re-checked against its wallet in the settle's own slot.
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "no recount in this slot");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (d, d_tok)]), (p1, vec![(b, b_tok)])])), "recount every vote");
+    next_slot(&mut c);
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "a recount of an earlier slot is not enough");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)]), (p1, vec![(b, b_tok)])])), "recount, d left out");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "every vote, not most");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(d, d_tok), (a, a_tok)])])), "recount d (a again: counted once)");
     ok(&c.process_instruction(&settle_ix(&k, &[p0, p1])), "settle (passes)");
     assert_eq!(state::read_u64(&get(&c, &k.mint).data, 36..44), consts::SUPPLY, "nothing is burned");
     assert_eq!(metadata_name_symbol(&c, &k), ("Make America".into(), "MAGA".into()));
@@ -536,6 +572,7 @@ fn full_rename_round_then_a_failed_round() {
     ok(&c.process_instruction(&ix), "propose round 2");
     ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote round 2 (2.5%)");
     warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(b, b_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle (fails)");
     assert_eq!(metadata_name_symbol(&c, &k).1, "MAGA");
     ok(&c.process_instruction(&close_vote_ix(&k, 2, &b, &q0)), "close round-2 vote");
@@ -562,7 +599,7 @@ fn recount_stops_one_bag_voting_from_two_wallets() {
     ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
     let (a, a_tok) = holder(&c, &k, 30_000_000);
     let (b, b_tok) = holder(&c, &k, 0);
-    let (h, h_tok) = holder(&c, &k, 10_000);
+    let (h, h_tok) = holder(&c, &k, 1_000_000);
     let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
     ok(&c.process_instruction(&ix), "propose");
 
@@ -589,8 +626,104 @@ fn recount_stops_one_bag_voting_from_two_wallets() {
         custom(E::InvalidAccount)
     );
     warp(&mut c, consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "last recount");
     ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle (fails: 0%)");
     assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP");
+}
+
+#[test]
+fn a_bag_moved_between_checks_of_different_slots_does_not_count_twice() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 30_000_000);
+    let (b, b_tok) = holder(&c, &k, 0);
+    let (h, h_tok) = holder(&c, &k, 1_000_000);
+    let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a (30M = 3%)");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b (the same 30M)");
+    shift(&c, &b_tok, &a_tok, 30_000_000);
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+
+    // The old race: a is checked while it holds the bag, the bag hops to b, b is checked in a LATER slot. Both
+    // records keep 30M (6% on paper, a rename would pass) - but settle counts only this slot's checks.
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "check a (holds 30M)");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    next_slot(&mut c);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(b, b_tok)])])), "check b (holds 30M), next slot");
+    assert_eq!(total_of(&c, &p0), 60_000_000, "both records still say 30M");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0])).program_result, custom(E::NotRechecked), "a was not checked in this slot");
+
+    // Checked together in one slot, the bag is only in one wallet.
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "check both in one slot");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle");
+    assert_eq!(get(&c, &p0).data[state::proposal::STATUS], state::STATUS_LOST, "3% counted, not 6%");
+    assert_eq!(coin_field_u64(&c, &k, state::coin::LEADER_TOTAL), 30_000_000 * TOKENS);
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP");
+}
+
+#[test]
+fn a_round_too_big_for_one_slot_settles_after_the_grace_period_on_the_votes_checked() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 60_000_000);
+    let (b, b_tok) = holder(&c, &k, 20_000_000);
+    let (ix, p0) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a 6%");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b 2%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(b, b_tok)])])), "only b checked");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0])).program_result, custom(E::NotRechecked));
+    warp(&mut c, consts::SETTLE_GRACE_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(b, b_tok)])])), "only b checked, after the grace");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle on the checked votes");
+    assert_eq!(get(&c, &p0).data[state::proposal::STATUS], state::STATUS_LOST, "a's unchecked 6% counts 0");
+}
+
+#[test]
+fn register_refuses_liquidity_outside_the_coins_position() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    // The rug: a dust position for the coin, the supply in a second position of the dev's (pool liquidity = both).
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    let mut acc = get(&c, &pool);
+    let all = state::read_u128(&acc.data, consts::damm_pool::LIQUIDITY);
+    let (dust, dust_nft) = fake_position(&c, &pool, &k.coin, all / 1_000);
+    POSITIONS.with(|m| m.borrow_mut().insert(pool, (dust, dust_nft)));
+    assert_eq!(c.process_instruction(&register_ix(&k, &pool, &a_vault)).program_result, custom(E::PoolNotCoins), "a second position holds the rest");
+    // A position whose NFT is not the coin's.
+    let (theirs, theirs_nft) = fake_position(&c, &pool, &k.dev, all);
+    POSITIONS.with(|m| m.borrow_mut().insert(pool, (theirs, theirs_nft)));
+    assert_eq!(c.process_instruction(&register_ix(&k, &pool, &a_vault)).program_result, custom(E::PoolNotCoins), "the NFT is the dev's");
+    // A position of another pool.
+    let (other, _) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    let other_pos = POSITIONS.with(|m| m.borrow()[&other]);
+    POSITIONS.with(|m| m.borrow_mut().insert(pool, other_pos));
+    assert_eq!(c.process_instruction(&register_ix(&k, &pool, &a_vault)).program_result, custom(E::PoolNotCoins), "another pool's position");
+    // Tokens merely sent to the vault are not liquidity: a 1% position plus 94% donated does not reach 95%.
+    let (thin, thin_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY / 100);
+    put(&c, thin_vault, token_account(&k.mint, &pk(&consts::DAMM_POOL_AUTHORITY), consts::SUPPLY / 100 * 95, false));
+    assert_eq!(c.process_instruction(&register_ix(&k, &thin, &thin_vault)).program_result, custom(E::PoolUnderfunded));
+    // The honest pool registers.
+    acc.data[consts::damm_pool::LIQUIDITY].copy_from_slice(&all.to_le_bytes());
+    put(&c, pool, acc);
+    let honest = fake_position(&c, &pool, &k.coin, all);
+    POSITIONS.with(|m| m.borrow_mut().insert(pool, honest));
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
 }
 
 #[test]
@@ -613,8 +746,8 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
 
-    // Never back to a pair the coin had: its customizable pool exists (a second one is impossible, and a full-range
-    // pool would re-price the coin far down). The wrong address is refused too.
+    // Never to a pair whose customizable pool exists (the coin had it before, or someone created it): a move only
+    // opens the coin's concentrated pool, never a full-range one. The wrong address is refused too.
     let used = cpool_pda(&k.mint, &stock);
     put(&c, used, Account { lamports: SOL, data: vec![0u8; 1112], owner: pk(&consts::DAMM_V2), executable: false, rent_epoch: 0 });
     let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
@@ -630,6 +763,7 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     ok(&c.process_instruction(&ix), "propose pool move");
     ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 6%");
     warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 6% (fails)");
     assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_NONE);
 
@@ -641,6 +775,7 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
     let fee = ata(&k.coin, &wsol());
     put(&c, fee, token_account(&wsol(), &k.coin, SOL, true));
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(a, a_tok), (b, b_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 11% (passes)");
     let coin = get(&c, &k.coin).data;
     assert_eq!(coin[state::coin::MOVE_STAGE], state::MOVE_PASSED);
@@ -648,10 +783,16 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     assert_eq!(state::read_u64(&get(&c, &k.mint).data, 36..44), consts::SUPPLY, "nothing is burned");
     assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP", "a pool move does not rename");
     assert_eq!(&get(&c, &q0).data[state::proposal::REWARD_MINT], wsol().as_ref());
+    // The steps are the crank's; a stranger can't cancel either, not this early.
+    let cancel = |signer: &Pubkey| Instruction::new_with_bytes(pid(), &[tag::REPOOL_CANCEL],
+        vec![AccountMeta::new_readonly(*signer, true), AccountMeta::new(k.coin, false), AccountMeta::new_readonly(pk(&consts::MEMO_PROGRAM), false)]);
+    let stranger = Pubkey::new_unique();
+    put(&c, stranger, sol_account(SOL));
+    assert_eq!(c.process_instruction(&cancel(&stranger)).program_result, custom(E::NotCrank));
 
     // No new proposals mid-move; winners can still claim their SOL.
     warp(&mut c, consts::REPOOL_COOLDOWN_SECS);
-    let (e, e_tok) = holder(&c, &k, 20_000);
+    let (e, e_tok) = holder(&c, &k, 2_000_000);
     let (ix, _) = propose_ix(&k, &e, &e_tok, 3, 0, b"Too Soon", b"SOON");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::MoveInProgress));
     let a_wsol = ata(&a, &wsol());
@@ -684,11 +825,20 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
             ],
         )
     };
-    assert_eq!(c.process_instruction(&swap(&Pubkey::new_unique())).program_result, custom(E::NotCrank));
+    // A day after the vote the crank has not moved it: anyone may run the steps (each checked on chain), in order.
+    assert_eq!(c.process_instruction(&swap(&stranger)).program_result, custom(E::WrongMoveStage), "open to anyone now, but in order");
     let crank = pk(&consts::CRANK);
     put(&c, crank, sol_account(SOL));
     assert_eq!(c.process_instruction(&airdrop_ix(&k, &crank, &[(a, 1)])).program_result, custom(E::MoveInProgress), "no airdrop mid-move");
     assert_eq!(c.process_instruction(&swap(&pk(&consts::CRANK))).program_result, custom(E::WrongMoveStage), "swap before withdraw");
+    // A move that can't be carried out does not hold the coin forever: anyone cancels it after MOVE_CANCEL_SECS.
+    ok(&c.process_instruction(&cancel(&stranger)), "cancel the stuck move");
+    let coin = get(&c, &k.coin).data;
+    assert_eq!(coin[state::coin::MOVE_STAGE], state::MOVE_NONE);
+    assert_eq!(&coin[state::coin::MOVE_TO], &[0u8; 32]);
+    assert_eq!(c.process_instruction(&cancel(&stranger)).program_result, custom(E::WrongMoveStage), "nothing left to cancel");
+    let (ix, _) = propose_ix(&k, &e, &e_tok, 3, 0, b"Now OK", b"OK");
+    ok(&c.process_instruction(&ix), "proposals open again");
 }
 
 #[test]
@@ -865,6 +1015,7 @@ fn fee_direction_vote_and_holder_airdrop() {
     ok(&c.process_instruction(&ix), "propose: fees to buyback and burn");
     ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 4%");
     warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 4% (fails)");
     assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_HOLDERS);
     warp(&mut c, consts::COOLDOWN_SECS);
@@ -873,6 +1024,7 @@ fn fee_direction_vote_and_holder_airdrop() {
     ok(&c.process_instruction(&vote_ix(&k, 2, &a, &a_tok, &q0)), "vote a");
     ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote b");
     warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(a, a_tok), (b, b_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 7% (passes)");
     assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_BURN);
     set_pot(&c, &k, SOL);
@@ -988,11 +1140,11 @@ fn moved_pool_keeps_the_old_pool_shape() {
     let old_price = consts::START_SQRT_PRICE * 2;
     // the new asset is worth 1/70 of the old per base unit: new sqrt price ~ old / sqrt(70)
     let new_price = (old_price as f64 / 70f64.sqrt()) as u128;
-    let b = new_lower_bound(new_price, old_min, old_price);
+    let b = new_lower_bound(new_price, old_min as f64 / old_price as f64);
     let ratio = b as f64 / new_price as f64;
     assert!((ratio - 0.5).abs() < 1e-12, "same min/price ratio, got {ratio}");
     // and never below DAMM's minimum
-    assert_eq!(new_lower_bound(consts::MIN_SQRT_PRICE * 2, 1, 1_000_000), consts::MIN_SQRT_PRICE);
+    assert_eq!(new_lower_bound(consts::MIN_SQRT_PRICE * 2, 1e-6), consts::MIN_SQRT_PRICE);
     // a full-range old pool stays (effectively) full range
-    assert!(new_lower_bound(old_price, consts::MIN_SQRT_PRICE, old_price) <= consts::MIN_SQRT_PRICE * 2);
+    assert!(new_lower_bound(old_price, consts::MIN_SQRT_PRICE as f64 / old_price as f64) <= consts::MIN_SQRT_PRICE * 2);
 }

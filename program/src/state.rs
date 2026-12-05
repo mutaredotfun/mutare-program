@@ -28,7 +28,9 @@ pub const COIN_LEN_V1: usize = 280;
 pub const COIN_LEN_V2: usize = 344;
 pub const ASSET_LEN: usize = 128;
 pub const TICKET_SEED: &[u8] = b"ticket";
-pub const PROPOSAL_LEN: usize = 464;
+pub const PROPOSAL_LEN: usize = 488;
+/// Proposals made before the same-slot vote checks (464 bytes): still readable for refunds, claims and closing.
+pub const PROPOSAL_LEN_V1: usize = 464;
 pub const VOTE_LEN: usize = 120;
 
 pub mod coin {
@@ -38,6 +40,9 @@ pub mod coin {
     /// 1 when the pair asset has a Pyth feed (its pool can be moved away by a vote), 0 when it is priced only by
     /// the crank's reference price (launch only).
     pub const QUOTE_MOVABLE: usize = 3;
+    /// u32, during a pool move: the old pool's shape (its lower sqrt price bound / its sqrt price, times 2^32), saved
+    /// by `repool_withdraw` so `repool_create` never reads the emptied old pool (whose price anyone could move).
+    pub const MOVE_SHAPE: core::ops::Range<usize> = 4..8;
     pub const MINT: Range<usize> = 8..40;
     pub const CREATOR: Range<usize> = 40..72;
     pub const POOL: Range<usize> = 72..104;
@@ -123,6 +128,11 @@ pub mod proposal {
     pub const TARGET: Range<usize> = 400..432;
     /// The asset this proposal's voter reward is paid in (the coin's pair asset when it won).
     pub const REWARD_MINT: Range<usize> = 432..464;
+    /// The slot of the latest `recount` of this proposal's votes, how many distinct votes it checked in that slot,
+    /// and the sum of those votes as checked (what `settle` counts, only when it runs in that same slot).
+    pub const CHECK_SLOT: Range<usize> = 464..472;
+    pub const CHECKED: Range<usize> = 472..476;
+    pub const CHECK_TOTAL: Range<usize> = 480..488;
 }
 pub const KIND_RENAME: u8 = 0;
 pub const KIND_REPOOL: u8 = 1;
@@ -143,6 +153,8 @@ pub const STATUS_LOST: u8 = 2;
 pub mod vote {
     use core::ops::Range;
     pub const BUMP: usize = 1;
+    /// u48: the slot this vote was last re-checked against its wallet by `recount` (0 = never).
+    pub const CHECKED_SLOT: Range<usize> = 2..8;
     pub const PROPOSAL: Range<usize> = 8..40;
     pub const VOTER: Range<usize> = 40..72;
     /// The voter's counted balance: set to the wallet's balance when it votes, only LOWERED after that by `recount`.
@@ -190,6 +202,17 @@ pub fn slot(base: usize, i: usize) -> core::ops::Range<usize> {
 #[inline(always)]
 pub fn book_asset(i: usize) -> core::ops::Range<usize> {
     coin::BOOK_ASSET + 32 * i..coin::BOOK_ASSET + 32 * i + 32
+}
+/// The u48 slot at `r` (6 bytes).
+#[inline(always)]
+pub fn read_u48(d: &[u8], r: core::ops::Range<usize>) -> u64 {
+    let mut b = [0u8; 8];
+    b[..6].copy_from_slice(&d[r]);
+    u64::from_le_bytes(b)
+}
+#[inline(always)]
+pub fn write_u48(d: &mut [u8], r: core::ops::Range<usize>, v: u64) {
+    d[r].copy_from_slice(&v.to_le_bytes()[..6]);
 }
 #[inline(always)]
 pub fn read_u128(d: &[u8], r: core::ops::Range<usize>) -> u128 {

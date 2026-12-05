@@ -123,7 +123,8 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
             cpi::transfer_checked(quote_program, coin_quote, quote_mint, dev_quote, coin, directed + pot, decimals, &signer)?;
         } else {
             let pot = util::book(coin, state::coin::POT_BY, &quote)?.saturating_add(directed);
-            util::set_book(coin, state::coin::POT_BY, &quote, pot)?;
+            // books full (old assets still owe rewards): the directed share stays unbooked, for the next winners
+            util::try_set_book(coin, state::coin::POT_BY, &quote, pot)?;
         }
     }
     if base > 0 {

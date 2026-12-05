@@ -6,7 +6,12 @@
 //!           4 agent's pair-asset account [writable] (its ATA), 5 coin fee account for the pair asset [writable],
 //!           6 DAMM v2 pool authority, 7 pool [writable], 8 position [writable], 9 token A vault [writable],
 //!           10 token B vault [writable], 11 mint, 12 pair asset mint, 13 position NFT account, 14 token program,
-//!           15 pair asset token program, 16 DAMM v2 event authority, 17 DAMM v2 program.
+//!           15 pair asset token program, 16 DAMM v2 event authority, 17 DAMM v2 program, 18 the instructions sysvar,
+//!           19 the new pair's DAMM customizable pool address (it must not exist).
+//! The whole move is one transaction: this withdraw is refused unless the same transaction goes on to `repool_create`
+//! this coin (so the swap too) - the liquidity never waits in the agent, and nothing can happen to the emptied old
+//! pool in between. If the new pair's pool already exists (someone created it after the vote), the move can't open
+//! the coin's concentrated pool and is refused here: the coin stays where it is and `repool_cancel` drops the move.
 //! Data:     none.
 
 use pinocchio::{
@@ -26,17 +31,20 @@ use crate::{
 
 pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::log("Instruction: PoolMoveWithdraw");
-    let [crank, coin, agent, agent_base, agent_quote, coin_quote, pool_authority, pool, position, a_vault, b_vault, mint, quote_mint, nft_account, token, quote_program, event_authority, damm, ..] =
+    let [crank, coin, agent, agent_base, agent_quote, coin_quote, pool_authority, pool, position, a_vault, b_vault, mint, quote_mint, nft_account, token, quote_program, event_authority, damm, sysvar_ixs, target_cpool, ..] =
         accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     util::done(data, 0)?;
-    util::check_crank(crank)?;
     let (mint_addr, bump) = util::coin_of(coin)?;
+    util::check_mover(crank, coin, consts::MOVE_OPEN_SECS)?;
     if coin.try_borrow()?[state::coin::MOVE_STAGE] != state::MOVE_PASSED {
         return Err(MutareError::WrongMoveStage.into());
     }
+    util::move_is_atomic(sysvar_ixs, coin.address())?;
+    let target = state::read_32(&coin.try_borrow()?, state::coin::MOVE_TO);
+    util::pair_unused(target_cpool, &mint_addr, &target)?;
     let (quote, _) = util::quote_of(coin)?;
     let (agent_addr, _) = util::agent_of(coin, &mint_addr)?;
     util::expect(agent, &agent_addr)?;
@@ -70,6 +78,17 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
             return Err(MutareError::InvalidPool.into());
         }
     }
+
+    // The old pool's shape, saved for the new pool (read now, while the coin's liquidity is still in it).
+    let shape = {
+        let p = pool.try_borrow()?;
+        let (lo, price) = (state::read_u128(&p, damm_pool::SQRT_MIN_PRICE), state::read_u128(&p, damm_pool::SQRT_PRICE));
+        if price == 0 || lo > price {
+            return Err(MutareError::InvalidPool.into());
+        }
+        (((lo as f64 / price as f64) * 4_294_967_296.0) as u64).clamp(1, u32::MAX as u64) as u32
+    };
+    state::write_u32(&mut coin.try_borrow_mut()?, state::coin::MOVE_SHAPE, shape);
 
     let cs = CoinSigner::new(&mint_addr, bump);
     let seeds = cs.seeds();
@@ -109,7 +128,10 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         let have = util::token_account(coin_quote)?.2;
         // What this asset still owes (winners' rewards, the pot) stays in its fee account.
         let (q, _) = util::quote_of(coin)?;
-        let owed = util::book(coin, state::coin::RESERVED_BY, &q)?.saturating_add(util::book(coin, state::coin::POT_BY, &q)?);
+        // The directed pot moves too (an old asset's pot could never be spent after the move): only the
+        // winners' unclaimed rewards stay.
+        let owed = util::book(coin, state::coin::RESERVED_BY, &q)?;
+        util::set_book(coin, state::coin::POT_BY, &q, 0)?;
         let free = have.saturating_sub(owed);
         if free > 0 {
             let decimals = util::mint_decimals(quote_mint)?;

@@ -31,8 +31,8 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if amount == 0 {
         return Err(MutareError::ZeroAmount.into());
     }
-    util::check_crank(crank)?;
     let (mint, _) = util::coin_of(coin)?;
+    util::check_mover(crank, coin, consts::MOVE_OPEN_SECS)?;
     let target = {
         let c = coin.try_borrow()?;
         if c[state::coin::MOVE_STAGE] != state::MOVE_WITHDRAWN {

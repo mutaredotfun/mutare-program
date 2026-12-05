@@ -26,8 +26,9 @@ pub const LAUNCH_FEE_REDUCTION: u64 = 980_000_000; // 99% - 98% = the 1% floor
 
 /// A rename passes when the votes for the leading proposal (each voter's wallet balance) add up to this share of the supply.
 pub const PASS_BPS: u64 = 500;
-/// A proposer must hold at least this many tokens (10,000 whole tokens) - no fee, but a real stake.
-pub const MIN_PROPOSER_TOKENS: u64 = 10_000 * 1_000_000;
+/// A proposer must hold at least this many tokens: 1,000,000 whole tokens, 0.1% of the supply - no fee, but a real
+/// stake (one bag passed between wallets to fill a round's slots now costs 0.1% of the coin, not 0.001%).
+pub const MIN_PROPOSER_TOKENS: u64 = 1_000_000 * 1_000_000;
 /// Most proposals one round can hold (each has its own vault, so this bounds a round's rent and settle work).
 pub const MAX_PROPOSALS: u32 = 16;
 /// Share of the pool's trading fees that goes to the treasury.
@@ -43,6 +44,8 @@ pub const REPOOL_PASS_BPS: u64 = 1_000;
 /// After a pool move, the new pool may hold at most this share of the withdrawn tokens UNUSED (else the crank
 /// opened it at a price that does not match what it withdrew and swapped, and the move is refused).
 pub const REPOOL_MAX_LEFTOVER_BPS: u64 = 100;
+/// A pool move's opening sqrt price may differ from the one that fits what the agent holds by at most this much.
+pub const REPOOL_PRICE_TOLERANCE_BPS: u64 = 50;
 /// The new pool's trading fee: flat 1% (no launch tax on a pool move).
 pub const REPOOL_FEE_NUMERATOR: u64 = 10_000_000;
 /// Lamports the crank lends the coin's agent to pay the new pool's rent.
@@ -68,14 +71,34 @@ pub const CHECK_SECS: i64 = 300;
 pub const COOLDOWN_SECS: i64 = 21_600;
 #[cfg(feature = "mainnet")]
 pub const REPOOL_COOLDOWN_SECS: i64 = 86_400;
+/// `settle` counts only votes re-checked against their wallets in its own slot, and wants every vote of every
+/// proposal re-checked in that slot (the crank sends the last recount and the settle together, as one Jito bundle on
+/// mainnet: a bag can't be in two voting wallets at two checks of the same slot). A round too big for one slot can
+/// still be settled this long after its check window, on the votes re-checked in the settle's slot only (unchecked
+/// votes count 0 - a vote is never counted without its check, so a coin can't stay stuck behind a huge round).
+/// A passed pool move's steps are the crank's; this long after the vote passed, anyone may run them (every step is
+/// checked on chain: the swap against Pyth, the new pool's price against what was withdrawn), and after
+/// MOVE_CANCEL_SECS anyone may cancel a move that can't finish (`repool_cancel`): no coin waits on the crank forever.
+#[cfg(feature = "devnet")]
+pub const MOVE_OPEN_SECS: i64 = 60;
+#[cfg(feature = "mainnet")]
+pub const MOVE_OPEN_SECS: i64 = 3_600;
+#[cfg(feature = "devnet")]
+pub const MOVE_CANCEL_SECS: i64 = 120;
+#[cfg(feature = "mainnet")]
+pub const MOVE_CANCEL_SECS: i64 = 6 * 3_600;
+#[cfg(feature = "devnet")]
+pub const SETTLE_GRACE_SECS: i64 = 60;
+#[cfg(feature = "mainnet")]
+pub const SETTLE_GRACE_SECS: i64 = 1_800;
 
 #[cfg(feature = "devnet")]
 pub const TREASURY: Address = Address::from_str_const("8n4oNzKu9tLK5znUNyZMiCsTwMo269ijCrRpKaVDvbpH");
-/// MAINNET TREASURY: the platform wallet (receives 20% of every coin's pool fees; never signs for Mutare).
+/// MAINNET TREASURY: the owner's wallet (receives 20% of every coin's pool fees; never signs for Mutare).
 #[cfg(feature = "mainnet")]
 pub const TREASURY: Address = Address::from_str_const("MUTARECt8MbjYGEthnRmQU29A8uZhEc2EgZZxECyNA3");
 /// The only key that may run the steps of a pool move (withdraw, swap at a fresh market price, create the new pool).
-/// Its own key (lives on the crank server), never the upgrade authority.
+/// Its own key (keys/<cluster>-crank.json, lives on the crank server), never the upgrade authority.
 #[cfg(feature = "devnet")]
 pub const CRANK: Address = Address::from_str_const("3Ydtc6Gt43LuN7XUT3qsYCwU9Sg8kLyHVf5AtV5pfxkZ");
 #[cfg(feature = "mainnet")]
@@ -89,7 +112,6 @@ const MAINNET_CRANK: Address = Address::from_str_const("MUTAREJDSKBGv9rkFdiTmFLX
 pub const ADMIN: Address = Address::from_str_const("8n4oNzKu9tLK5znUNyZMiCsTwMo269ijCrRpKaVDvbpH");
 #[cfg(feature = "mainnet")]
 pub const ADMIN: Address = Address::from_str_const("MUTARErmgNmK9Ui6pvvFZtNV6GX1jAfmS2c4gVAmBCc");
-/// The built-in asset list of earlier devnet builds, by book slot: `migrate` labels old coins' book slots with it.
 #[cfg(feature = "devnet")]
 pub const LEGACY_ASSETS: [Address; 2] = [
     Address::from_str_const("So11111111111111111111111111111111111111112"),
@@ -161,6 +183,8 @@ pub mod damm_pool {
     pub const TOKEN_B_MINT: core::ops::Range<usize> = 200..232;
     pub const TOKEN_A_VAULT: core::ops::Range<usize> = 232..264;
     pub const TOKEN_B_VAULT: core::ops::Range<usize> = 264..296;
+    /// u128: the pool's total liquidity, every position's together.
+    pub const LIQUIDITY: core::ops::Range<usize> = 360..376;
     pub const CREATOR: core::ops::Range<usize> = 648..680;
     pub const LEN: usize = 1112;
     /// Base fee (pod-aligned time scheduler): cliff u64 @8, mode u8 @16, periods u16 @22, frequency u64 @24,
@@ -176,9 +200,16 @@ pub mod damm_pool {
     pub const ACTIVATION_TYPE: usize = 480;
     pub const COLLECT_FEE_MODE: usize = 484;
 }
-/// DAMM v2 Position account: discriminator, then pool @8.
+/// DAMM v2 Position account: discriminator, pool @8, nft_mint @40, then (u128 each) unlocked_liquidity @152,
+/// vested_liquidity @168, permanent_locked_liquidity @184 (checked against a mainnet pool: one position's three add up
+/// to the pool's LIQUIDITY).
 pub const DAMM_POSITION_DISCRIMINATOR: [u8; 8] = [170, 188, 143, 228, 122, 64, 247, 208];
 pub mod damm_position {
     pub const POOL: core::ops::Range<usize> = 8..40;
+    pub const NFT_MINT: core::ops::Range<usize> = 40..72;
+    pub const UNLOCKED_LIQUIDITY: core::ops::Range<usize> = 152..168;
+    pub const VESTED_LIQUIDITY: core::ops::Range<usize> = 168..184;
+    pub const LOCKED_LIQUIDITY: core::ops::Range<usize> = 184..200;
     pub const MIN_LEN: usize = 72;
+    pub const LIQUIDITY_LEN: usize = 200;
 }
