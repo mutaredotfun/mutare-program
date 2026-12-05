@@ -82,7 +82,7 @@ solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 
 solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
   --library-name mutare_winternitz -- --features bpf-entrypoint,mainnet
 
-solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 37c50ccc088cf6b8d3cb4bac744b8bc50f643cda2f13be716211af8fe8d1f5a1
+solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 313a44a70125b40773f06f32847a25e1c4ceda6519bbf01d1a10116b81201f4e
 solana-verify get-program-hash MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H   # 57b47de2c9ff31a91fefe510d68f25b5f1ee67dfe7c73945bfafb3231c9222f1
 ```
 
