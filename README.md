@@ -1,7 +1,7 @@
 # Mutare program
 
-The on-chain programs behind [mutare.fun](https://mutare.fun): a Solana launchpad where a coin's holders lock tokens
-to vote on three things about it: its **name** (metadata), where its **fees go**, and which asset its
+The on-chain programs behind [mutare.fun](https://mutare.fun): a Solana launchpad where holders vote, by locking their
+tokens, to change three things about a coin: its **name** (metadata), where its **fees go**, and which asset its
 **pool** is paired with. Pools are on **Meteora DAMM v2**.
 
 | | |
@@ -33,8 +33,9 @@ to vote on three things about it: its **name** (metadata), where its **fees go**
   at most 2% short of the oracle value, 0.25% for anyone else running a move left for an hour; prices at most 60 s old), and opens the new pool; any unused remainder above
   1% refuses the move.
 - **Pair assets.** An on-chain list (`["asset", mint]`), managed by the admin; reference prices refreshed by the
-  crank. Pool moves only between assets with a Pyth feed. Tokenized stocks' share multiplier (Token-2022 scaled UI
-  amount) is applied.
+  crank. 533 assets: tokenized stocks (xStocks, Backpack, PreStocks) and crypto, each with a market. Pool moves only
+  between assets with a live Pyth feed (24 crypto assets today); stocks are launch-only until their Pyth prices are
+  posted on chain. Tokenized stocks' share multiplier (Token-2022 scaled UI amount) is applied.
 
 | Tag | Instruction | Who |
 |---|---|---|
