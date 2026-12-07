@@ -24,11 +24,15 @@ pub const LAUNCH_FEE_PERIODS: u16 = 1;
 pub const LAUNCH_FEE_PERIOD_SLOTS: u64 = 1;
 pub const LAUNCH_FEE_REDUCTION: u64 = 980_000_000; // 99% - 98% = the 1% floor
 
-/// A rename passes when the votes for the leading proposal (tokens locked by its voters) add up to this share of the supply.
+/// A rename passes when the votes for the leading proposal (its voters' wallet balances) add up to this share of the supply.
 pub const PASS_BPS: u64 = 500;
-/// A proposer locks this many tokens in the proposal's vault until the round is settled: 1,000,000 whole tokens, 0.1%
-/// of the supply. No fee, but a real stake: filling a round's 16 slots locks 1.6% of the supply for the round.
+/// A proposer must hold at least this many tokens: 1,000,000 whole tokens, 0.1% of the supply (nothing is locked).
 pub const MIN_PROPOSER_TOKENS: u64 = 1_000_000 * 1_000_000;
+/// A wallet votes only while it holds at least this many (0.1% of the supply): dust wallets can't fill a round.
+pub const MIN_VOTE_TOKENS: u64 = 1_000_000 * 1_000_000;
+/// Most vote records one round holds: the crank re-checks every one of them in the settle's slot (one Jito bundle of
+/// at most 5 transactions). A full round takes a new vote only in place of a vote whose wallet holds less.
+pub const MAX_ROUND_VOTES: u32 = 48;
 /// Most proposals one round can hold (each has its own vault, so this bounds a round's rent and settle work).
 pub const MAX_PROPOSALS: u32 = 16;
 /// Share of the pool's trading fees that goes to the treasury.
@@ -51,10 +55,23 @@ pub const REPOOL_FEE_NUMERATOR: u64 = 10_000_000;
 /// Lamports the crank lends the coin's agent to pay the new pool's rent.
 pub const REPOOL_RENT_LAMPORTS: u64 = 100_000_000;
 
-/// Round timing. Devnet: short, so a whole rename can be tested in minutes. Mainnet: an hour to vote,
-/// then 6 h of rest after a change (24 h after a pool move).
+/// Round timing. Devnet: short, so a whole rename can be tested in minutes. Mainnet: an hour to vote, five minutes of
+/// recounts, then 6 h of rest after a change (24 h after a pool move). After a round ends, votes are re-checked
+/// against the wallets for CHECK_SECS (`recount` only LOWERS a vote to what the wallet still holds).
 #[cfg(feature = "devnet")]
 pub const ROUND_SECS: i64 = 90;
+#[cfg(feature = "devnet")]
+pub const CHECK_SECS: i64 = 30;
+#[cfg(feature = "mainnet")]
+pub const CHECK_SECS: i64 = 300;
+/// Only the crank settles: its last recount of every vote and the settle land together, one Jito bundle (nothing of
+/// anyone else's can run between them, so a bag can't be in two wallets at their checks). If the crank has not
+/// settled this long after the check window, anyone may close the round with NOTHING passed: a stopped crank can
+/// only delay a change, never let an unchecked count through.
+#[cfg(feature = "devnet")]
+pub const SETTLE_EXPIRE_SECS: i64 = 120;
+#[cfg(feature = "mainnet")]
+pub const SETTLE_EXPIRE_SECS: i64 = 2 * 3_600;
 #[cfg(feature = "devnet")]
 pub const COOLDOWN_SECS: i64 = 60;
 #[cfg(feature = "devnet")]

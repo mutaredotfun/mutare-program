@@ -269,7 +269,7 @@ impl CoinSigner {
 /// Loads a proposal of `coin` and returns (round, index, vault address).
 pub fn proposal_of(proposal: &AccountView, coin: &Address) -> Result<(u64, u32), ProgramError> {
     if check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN).is_err()
-        && check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN_V2).is_err()
+        && check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN_LOCKED).is_err()
     {
         check_owned(proposal, state::PROPOSAL_DISC, state::PROPOSAL_LEN_V1)?;
     }
@@ -461,39 +461,23 @@ pub fn now() -> Result<i64, ProgramError> {
 pub fn slot() -> Result<u64, ProgramError> {
     Ok(Clock::get()?.slot)
 }
-/// A proposal whose votes lock their tokens (PROPOSAL_LEN), not an older one.
-pub fn is_escrow(proposal: &AccountView) -> bool {
-    proposal.data_len() == state::PROPOSAL_LEN
-}
-/// Refuses anything but a proposal whose votes lock their tokens.
+/// A proposal of a round that is still open: one made with the vote-check fields (not an older layout).
 pub fn check_current(proposal: &AccountView) -> ProgramResult {
-    if !is_escrow(proposal) {
+    if proposal.data_len() != state::PROPOSAL_LEN {
         return Err(MutareError::InvalidAccount.into());
     }
     Ok(())
 }
-/// Checks `vault` is `proposal`'s vault (`["vault", proposal]`, bump kept in the proposal).
-pub fn check_vault(proposal: &AccountView, vault: &AccountView) -> ProgramResult {
-    let bump = proposal.try_borrow()?[state::proposal::VAULT_BUMP];
-    expect(vault, &derive(&[state::VAULT_SEED, proposal.address().as_ref()], bump)?)
-}
-/// Checks `account` is a token account of `mint` owned by `owner` (where locked tokens may be returned).
-pub fn check_token_owner(account: &AccountView, mint: &Address, owner: &Address) -> ProgramResult {
-    let (m, o, _) = token_account(account)?;
-    if m != *mint || o != *owner {
-        return Err(MutareError::InvalidAccount.into());
+/// What a vote's token account holds now for `voter`, of `mint`: a closed account, or one that is no longer the
+/// voter's account of the coin, holds 0.
+pub fn held_by(token: &AccountView, mint: &Address, voter: &[u8; 32]) -> u64 {
+    if token.lamports() == 0 || !(token.owned_by(&consts::TOKEN_PROGRAM) || token.owned_by(&consts::TOKEN_2022_PROGRAM)) {
+        return 0;
     }
-    Ok(())
-}
-/// Pays `amount` of the coin out of a proposal's vault (signed by the coin PDA).
-pub fn vault_pay(token: &AccountView, vault: &AccountView, to: &AccountView, coin: &AccountView, mint: &Address, bump: u8, amount: u64) -> ProgramResult {
-    if amount == 0 {
-        return Ok(());
+    match token_account(token) {
+        Ok((m, o, a)) if m == *mint && o.as_array() == voter => a,
+        _ => 0,
     }
-    expect(token, &consts::TOKEN_PROGRAM)?;
-    let cs = CoinSigner::new(mint, bump);
-    let seeds = cs.seeds();
-    crate::cpi::token_transfer(token, vault, to, coin, amount, &[Signer::from(&seeds)])
 }
 
 /// Moves all lamports to `to` and closes `account`.

@@ -81,6 +81,7 @@ fn ctx() -> Ctx {
     let c = m.with_context(HashMap::new());
     put_asset(&c, &wsol(), 9, Some(SOL_FEED), 1_000_000_000 * 1_000_000, b"SOL");
     put_asset(&c, &stock(), 6, Some(STOCK_FEED), 14_577_000 * 1_000_000, b"STOCK");
+    put(&c, pk(&consts::CRANK), sol_account(SOL));
     c
 }
 
@@ -98,6 +99,9 @@ fn warp(c: &mut Ctx, secs: i64) {
     c.mollusk.sysvars.clock.slot += (secs.max(1) as u64) * 5 / 2; // ~400 ms slots
 }
 /// One slot later, same second.
+fn next_slot(c: &mut Ctx) {
+    c.mollusk.sysvars.clock.slot += 1;
+}
 
 fn sol_account(lamports: u64) -> Account {
     Account::new(lamports, 0, &solana_sdk_ids::system_program::id())
@@ -254,7 +258,7 @@ fn proposal_pda(k: &Coin, round: u64, index: u32) -> (Pubkey, u8) {
 
 fn propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, name: &[u8], symbol: &[u8]) -> (Instruction, Pubkey) {
     let (p, pb) = proposal_pda(k, round, index);
-    let mut data = vec![tag::PROPOSE, pb, vault_pda(&p).1, state::KIND_RENAME];
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_RENAME];
     data.extend(s(name));
     data.extend(s(symbol));
     data.extend(s(b"https://mutare.fun/m/x.json"));
@@ -278,65 +282,67 @@ fn propose_with(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, p: Pubkey,
             AccountMeta::new(k.coin, false),
             AccountMeta::new(p, false),
             AccountMeta::new_readonly(k.mint, false),
-            AccountMeta::new(*proposer_token, false),
+            AccountMeta::new_readonly(*proposer_token, false),
             AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
             AccountMeta::new(ticket, false),
-            AccountMeta::new(vault_pda(&p).0, false),
-            AccountMeta::new_readonly(token_program(), false),
         ],
     )
-}
-
-/// A proposal's vault (its proposer's stake and its votes' locked tokens).
-fn vault_pda(p: &Pubkey) -> (Pubkey, u8) {
-    Pubkey::find_program_address(&[state::VAULT_SEED, p.as_ref()], &pid())
 }
 
 fn vote_pda(k: &Coin, round: u64, voter: &Pubkey) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[state::VOTE_SEED, k.coin.as_ref(), &round.to_le_bytes(), voter.as_ref()], &pid())
 }
 
-/// A vote locking the voter's whole balance.
-fn vote_ix(c: &Ctx, k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey) -> Instruction {
-    vote_amt_ix(k, round, voter, voter_token, proposal, amount_of(c, voter_token))
-}
-
-fn vote_amt_ix(k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey, amount: u64) -> Instruction {
+fn vote_ix(k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey) -> Instruction {
     let (vote, vb) = vote_pda(k, round, voter);
     Instruction::new_with_bytes(
         pid(),
-        &[&[tag::VOTE, vb][..], &amount.to_le_bytes()].concat(),
+        &[tag::VOTE, vb],
         vec![
             AccountMeta::new(*voter, true),
-            AccountMeta::new_readonly(k.coin, false),
+            AccountMeta::new(k.coin, false),
             AccountMeta::new(*proposal, false),
-            AccountMeta::new(*voter_token, false),
+            AccountMeta::new_readonly(*voter_token, false),
             AccountMeta::new(vote, false),
             AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
-            AccountMeta::new(vault_pda(proposal).0, false),
-            AccountMeta::new_readonly(token_program(), false),
         ],
     )
 }
 
-fn unvote_ix(k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey, amount: u64) -> Instruction {
-    Instruction::new_with_bytes(
-        pid(),
-        &[&[tag::UNVOTE][..], &amount.to_le_bytes()].concat(),
-        vec![
-            AccountMeta::new(*voter, true),
-            AccountMeta::new_readonly(k.coin, false),
-            AccountMeta::new(*proposal, false),
-            AccountMeta::new(vote_pda(k, round, voter).0, false),
-            AccountMeta::new(vault_pda(proposal).0, false),
-            AccountMeta::new(*voter_token, false),
-            AccountMeta::new_readonly(token_program(), false),
-        ],
-    )
+/// A vote in a full round, naming the vote it replaces.
+#[allow(clippy::too_many_arguments)]
+fn vote_replacing(k: &Coin, round: u64, voter: &Pubkey, voter_token: &Pubkey, proposal: &Pubkey, old: &Pubkey, old_token: &Pubkey, old_proposal: &Pubkey) -> Instruction {
+    let mut ix = vote_ix(k, round, voter, voter_token, proposal);
+    ix.accounts.extend([
+        AccountMeta::new(vote_pda(k, round, old).0, false),
+        AccountMeta::new_readonly(*old_token, false),
+        AccountMeta::new(*old, false),
+        AccountMeta::new(*old_proposal, false),
+    ]);
+    ix
 }
 
+/// recount over (proposal, [(voter, voter_token)]) groups.
+fn recount_ix(k: &Coin, round: u64, groups: &[(Pubkey, Vec<(Pubkey, Pubkey)>)]) -> Instruction {
+    let mut metas = vec![AccountMeta::new_readonly(k.coin, false)];
+    for (p, votes) in groups {
+        metas.push(AccountMeta::new(*p, false));
+        for (voter, tok) in votes {
+            metas.push(AccountMeta::new(vote_pda(k, round, voter).0, false));
+            metas.push(AccountMeta::new_readonly(*tok, false));
+        }
+    }
+    Instruction::new_with_bytes(pid(), &[tag::RECOUNT], metas)
+}
+
+/// The crank's settle.
 fn settle_ix(k: &Coin, proposals: &[Pubkey]) -> Instruction {
+    settle_by(k, &pk(&consts::CRANK), proposals)
+}
+
+fn settle_by(k: &Coin, caller: &Pubkey, proposals: &[Pubkey]) -> Instruction {
     let mut metas = vec![
+        AccountMeta::new_readonly(*caller, true),
         AccountMeta::new(k.coin, false),
         AccountMeta::new_readonly(k.mint, false),
         AccountMeta::new(k.metadata, false),
@@ -357,9 +363,6 @@ fn close_vote_ix(k: &Coin, round: u64, voter: &Pubkey, proposal: &Pubkey) -> Ins
             AccountMeta::new_readonly(k.coin, false),
             AccountMeta::new(*proposal, false),
             AccountMeta::new(vote_pda(k, round, voter).0, false),
-            AccountMeta::new(vault_pda(proposal).0, false),
-            AccountMeta::new(ata(voter, &k.mint), false),
-            AccountMeta::new_readonly(token_program(), false),
         ],
     )
 }
@@ -369,15 +372,7 @@ fn close_proposal_ix(k: &Coin, proposer: &Pubkey, p: &Pubkey, round: u64) -> Ins
     Instruction::new_with_bytes(
         pid(),
         &[tag::CLOSE_PROPOSAL],
-        vec![
-            AccountMeta::new(*proposer, false),
-            AccountMeta::new_readonly(k.coin, false),
-            AccountMeta::new(*p, false),
-            AccountMeta::new(ticket, false),
-            AccountMeta::new(vault_pda(p).0, false),
-            AccountMeta::new(ata(proposer, &k.mint), false),
-            AccountMeta::new_readonly(token_program(), false),
-        ],
+        vec![AccountMeta::new(*proposer, false), AccountMeta::new_readonly(k.coin, false), AccountMeta::new(*p, false), AccountMeta::new(ticket, false)],
     )
 }
 
@@ -398,9 +393,6 @@ fn claim_ix(k: &Coin, round: u64, voter: &Pubkey, voter_wsol: &Pubkey, proposal:
             AccountMeta::new(ata(&k.coin, &wsol()), false),
             AccountMeta::new(*voter_wsol, false),
             AccountMeta::new_readonly(wsol(), false),
-            AccountMeta::new_readonly(token_program(), false),
-            AccountMeta::new(vault_pda(proposal).0, false),
-            AccountMeta::new(ata(voter, &k.mint), false),
             AccountMeta::new_readonly(token_program(), false),
         ],
     )
@@ -432,7 +424,7 @@ fn put_wsol_mint(c: &Ctx) {
 
 fn repool_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, target: &Pubkey) -> (Instruction, Pubkey) {
     let (p, pb) = proposal_pda(k, round, index);
-    let mut data = vec![tag::PROPOSE, pb, vault_pda(&p).1, state::KIND_REPOOL];
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_REPOOL];
     data.extend(target.as_ref());
     data.extend([9u8; 32]);
     let mut ix = propose_with(k, proposer, proposer_token, p, data);
@@ -534,7 +526,7 @@ fn full_rename_round_then_a_failed_round() {
     let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
     ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
 
-    // Proposing locks 0.1% of the supply (1,000,000 tokens).
+    // Only wallets holding at least 0.1% of the supply (1,000,000 tokens) can propose.
     let (nobody, nobody_tok) = holder(&c, &k, 0);
     let (ix, _) = propose_ix(&k, &nobody, &nobody_tok, 1, 0, b"Nope", b"NOPE");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder));
@@ -542,51 +534,52 @@ fn full_rename_round_then_a_failed_round() {
     let (ix, _) = propose_ix(&k, &small, &small_tok, 1, 0, b"Nope", b"NOPE");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder), "999,999 tokens (just under 0.1%) is not enough");
 
-    // Round 1: two proposals; each proposer's stake is locked in its proposal's vault.
+    // Round 1: two proposals.
     let (ix, p0) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
     ok(&c.process_instruction(&ix), "propose #0");
-    assert_eq!(amount_of(&c, &a_tok), 29_000_000 * TOKENS, "the stake left the wallet");
-    assert_eq!(amount_of(&c, &vault_pda(&p0).0), 1_000_000 * TOKENS);
     let (ix, _) = propose_ix(&k, &a, &a_tok, 1, 1, b"Again", b"AGAIN");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::AlreadyProposed), "one proposal per wallet per round");
     let (ix, p1) = propose_ix(&k, &b, &b_tok, 1, 1, b"Trump Media", b"DJT");
     ok(&c.process_instruction(&ix), "propose #1");
 
-    // Votes lock tokens. MAGA: a 29M + d 25M = 5.4% of supply; DJT: b 24M.
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &a, &a_tok, &p0)), "vote a");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &b, &b_tok, &p1)), "vote b");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &d, &d_tok, &p0)), "vote d");
-    assert_eq!(amount_of(&c, &a_tok), 0, "the voter's tokens are locked");
-    assert_eq!(total_of(&c, &p0), 54_000_000);
-    assert_eq!(amount_of(&c, &vault_pda(&p0).0), 55_000_000 * TOKENS, "stake + votes");
-    assert_eq!(c.process_instruction(&vote_amt_ix(&k, 1, &d, &d_tok, &p1, 1)).program_result, custom(E::AlreadyVoted), "one proposal per wallet per round");
-    // Unvote takes tokens back while the round runs; voting again locks them again.
-    ok(&c.process_instruction(&unvote_ix(&k, 1, &d, &d_tok, &p0, 5_000_000 * TOKENS)), "d unvotes 5M");
-    assert_eq!(total_of(&c, &p0), 49_000_000);
-    assert_eq!(amount_of(&c, &d_tok), 5_000_000 * TOKENS);
-    assert_ne!(c.process_instruction(&unvote_ix(&k, 1, &d, &d_tok, &p0, 21_000_000 * TOKENS)).program_result, PR::Success, "not more than locked");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &d, &d_tok, &p0)), "d votes the 5M again");
-    assert_eq!(total_of(&c, &p0), 54_000_000);
+    // Votes are wallet balances; nothing leaves the wallet. MAGA: a 30M + d 25M = 5.5% of supply; DJT: b 25M.
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p1)), "vote b");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &d, &d_tok, &p0)), "vote d");
+    assert_eq!(amount_of(&c, &a_tok), 30_000_000 * TOKENS, "the voter keeps their tokens");
+    assert_eq!(total_of(&c, &p0), 55_000_000);
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p1)).program_result, custom(E::AlreadyVoted), "one proposal per wallet per round");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "a votes again (refresh)");
+    assert_eq!(total_of(&c, &p0), 55_000_000, "a refresh does not double the vote");
 
-    // Not before the round ends; votes can't be closed while it runs.
+    // Not before the round ends, nor during the check window; votes can't be closed while it runs.
     assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::RoundRunning));
     assert_eq!(c.process_instruction(&close_vote_ix(&k, 1, &b, &p1)).program_result, custom(E::NotRefundable));
     warp(&mut c, consts::ROUND_SECS);
-    assert_eq!(c.process_instruction(&vote_amt_ix(&k, 1, &b, &b_tok, &p1, 1)).program_result, custom(E::RoundEnded));
-    assert_eq!(c.process_instruction(&unvote_ix(&k, 1, &b, &b_tok, &p1, 1)).program_result, custom(E::RoundEnded), "no unvote after the round");
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p1)).program_result, custom(E::RoundEnded));
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::Checking));
+    warp(&mut c, consts::CHECK_SECS);
     assert_eq!(c.process_instruction(&settle_ix(&k, &[p0])).program_result, custom(E::MissingProposals), "every proposal of the round");
     assert_eq!(c.process_instruction(&settle_ix(&k, &[p1, p0])).program_result, custom(E::MissingProposals), "in order");
 
-    // 2 SOL of fees are waiting in the coin's wSOL account: they become MAGA's voter reward. Settles right away.
+    // 2 SOL of fees are waiting in the coin's wSOL account: they become MAGA's voter reward.
     let fee = ata(&k.coin, &wsol());
     put(&c, fee, token_account(&wsol(), &k.coin, 2 * SOL, true));
+    // Every vote must be re-checked against its wallet in the settle's own slot.
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "no recount in this slot");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (d, d_tok)]), (p1, vec![(b, b_tok)])])), "recount every vote");
+    next_slot(&mut c);
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "a recount of an earlier slot is not enough");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)]), (p1, vec![(b, b_tok)])])), "recount, d left out");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0, p1])).program_result, custom(E::NotRechecked), "every vote, not most");
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(d, d_tok), (a, a_tok)])])), "recount d (a again: counted once)");
     ok(&c.process_instruction(&settle_ix(&k, &[p0, p1])), "settle (passes)");
     assert_eq!(state::read_u64(&get(&c, &k.mint).data, 36..44), consts::SUPPLY, "nothing is burned");
     assert_eq!(metadata_name_symbol(&c, &k), ("Make America".into(), "MAGA".into()));
     assert_eq!(book0(&c, &k, state::coin::RESERVED_BY), 2 * SOL);
-    assert_eq!(coin_field_u64(&c, &k, state::coin::LEADER_TOTAL), 54_000_000 * TOKENS);
+    assert_eq!(c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])).program_result, custom(E::NoRound), "no recount after settle");
 
-    // Winners share the reward 29:25 and get their tokens back; losers get their tokens back.
+    // Winners share the reward 30:25; losers just close their vote records.
     let a_wsol = ata(&a, &wsol());
     let d_wsol = ata(&d, &wsol());
     put(&c, a_wsol, token_account(&wsol(), &a, 0, true));
@@ -595,45 +588,39 @@ fn full_rename_round_then_a_failed_round() {
     assert_eq!(c.process_instruction(&claim_ix(&k, 1, &b, &ata(&b, &wsol()), &p1)).program_result, custom(E::InvalidAccount));
     ok(&c.process_instruction(&claim_ix(&k, 1, &a, &a_wsol, &p0)), "claim a");
     ok(&c.process_instruction(&claim_ix(&k, 1, &d, &d_wsol, &p0)), "claim d");
-    assert_eq!(amount_of(&c, &a_wsol), 2 * SOL * 29 / 54);
-    assert_eq!(amount_of(&c, &d_wsol), 2 * SOL * 25 / 54);
-    assert_eq!(amount_of(&c, &a_tok), 29_000_000 * TOKENS, "a's tokens are back");
-    assert_eq!(amount_of(&c, &d_tok), 25_000_000 * TOKENS, "d's tokens are back");
+    assert_eq!(amount_of(&c, &a_wsol), 2 * SOL * 30 / 55);
+    assert_eq!(amount_of(&c, &d_wsol), 2 * SOL * 25 / 55);
     assert_eq!(book0(&c, &k, state::coin::RESERVED_BY), 0, "the rounding dust is released when the last winner claims");
     assert_eq!(c.process_instruction(&close_proposal_ix(&k, &b, &p1, 1)).program_result, custom(E::NotRefundable), "not while a vote record is open");
     ok(&c.process_instruction(&close_vote_ix(&k, 1, &b, &p1)), "close b's vote");
     assert_eq!(get(&c, &vote_pda(&k, 1, &b).0).lamports, 0, "vote record closed");
-    assert_eq!(amount_of(&c, &b_tok), 24_000_000 * TOKENS, "b's vote is back");
 
     // Cooldown, then round 2 fails (below 5%).
-    let (ix, _) = propose_ix(&k, &d, &d_tok, 2, 0, b"Trump Media", b"DJT");
+    let (ix, _) = propose_ix(&k, &b, &b_tok, 2, 0, b"Trump Media", b"DJT");
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::Cooldown));
     warp(&mut c, consts::COOLDOWN_SECS);
-    let (ix, q0) = propose_ix(&k, &d, &d_tok, 2, 0, b"Trump Media", b"DJT");
+    let (ix, q0) = propose_ix(&k, &b, &b_tok, 2, 0, b"Trump Media", b"DJT");
     ok(&c.process_instruction(&ix), "propose round 2");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 2, &d, &d_tok, &q0)), "vote round 2 (2.4%)");
-    warp(&mut c, consts::ROUND_SECS);
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote round 2 (2.5%)");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(b, b_tok)])])), "recount");
     ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle (fails)");
     assert_eq!(metadata_name_symbol(&c, &k).1, "MAGA");
-    ok(&c.process_instruction(&close_vote_ix(&k, 2, &d, &q0)), "close round-2 vote");
+    ok(&c.process_instruction(&close_vote_ix(&k, 2, &b, &q0)), "close round-2 vote");
 
-    // Proposers get their stake and rent back: a winning proposal stays as history; losers close.
-    ok(&c.process_instruction(&close_proposal_ix(&k, &a, &p0, 1)), "close a winning proposal's ticket and vault");
+    // Rent back to proposers: a winning proposal stays as history; losers close.
+    ok(&c.process_instruction(&close_proposal_ix(&k, &a, &p0, 1)), "close a winning proposal's ticket");
     assert!(get(&c, &p0).lamports > 0, "a winning proposal stays as history");
-    assert_eq!(amount_of(&c, &a_tok), 30_000_000 * TOKENS, "a's stake is back");
-    assert_eq!(get(&c, &vault_pda(&p0).0).lamports, 0, "vault closed");
     let b_before = get(&c, &b).lamports;
     ok(&c.process_instruction(&close_proposal_ix(&k, &b, &p1, 1)), "close losing proposal");
     assert_eq!(get(&c, &p1).lamports, 0);
     assert!(get(&c, &b).lamports > b_before);
-    assert_eq!(amount_of(&c, &b_tok), 25_000_000 * TOKENS);
-    ok(&c.process_instruction(&close_proposal_ix(&k, &d, &q0, 2)), "close round-2 proposal");
-    assert_eq!(amount_of(&c, &d_tok), 25_000_000 * TOKENS);
+    ok(&c.process_instruction(&close_proposal_ix(&k, &b, &q0, 2)), "close round-2 proposal");
     let _ = store(&c);
 }
 
 #[test]
-fn a_locked_bag_counts_once() {
+fn recount_stops_one_bag_voting_from_two_wallets() {
     use mutare_program::error::MutareError as E;
     let mut c = ctx();
     put_wsol_mint(&c);
@@ -647,31 +634,171 @@ fn a_locked_bag_counts_once() {
     let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
     ok(&c.process_instruction(&ix), "propose");
 
-    // a locks 30M: there is nothing left to hand to b.
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &a, &a_tok, &p0)), "vote a");
-    assert_ne!(c.process_instruction(&vote_amt_ix(&k, 1, &b, &b_tok, &p0, 30_000_000 * TOKENS)).program_result, PR::Success, "b has nothing to lock");
-    // Taking them back to hand over un-counts them first.
-    ok(&c.process_instruction(&unvote_ix(&k, 1, &a, &a_tok, &p0, 30_000_000 * TOKENS)), "a unvotes all");
-    assert_eq!(get(&c, &vote_pda(&k, 1, &a).0).lamports, 0, "a's record closed");
+    // a votes with 30M, sends them to b, b votes with the same 30M: 60M on paper.
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a");
     shift(&c, &a_tok, &b_tok, 30_000_000);
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &b, &b_tok, &p0)), "b votes the same tokens");
-    assert_eq!(total_of(&c, &p0), 30_000_000, "counted once");
-    // One proposer bag can't open a second proposal in another wallet either: its 1M is locked.
-    let (h2, h2_tok) = holder(&c, &k, 0);
-    assert_eq!(amount_of(&c, &h_tok), 0);
-    let (ix, _) = propose_ix(&k, &h2, &h2_tok, 1, 1, b"Spam", b"SPAM");
-    assert_eq!(c.process_instruction(&ix).program_result, custom(E::NotHolder));
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b (same tokens)");
+    assert_eq!(total_of(&c, &p0), 60_000_000);
 
+    // The recount reads both wallets: a holds nothing now, so a's vote drops to 0.
     warp(&mut c, consts::ROUND_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "recount");
+    assert_eq!(total_of(&c, &p0), 30_000_000);
+
+    // Moving them back to a doesn't revive a's vote (a recount never raises one), and lowers b's on the next pass.
+    shift(&c, &b_tok, &a_tok, 30_000_000);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "recount again");
+    assert_eq!(total_of(&c, &p0), 0, "the hopping bag counts for nothing");
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)).program_result, custom(E::RoundEnded), "no re-vote after the round");
+
+    // A sold or closed token account counts 0; the wrong token account is refused.
+    assert_eq!(
+        c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, b_tok)])])).program_result,
+        custom(E::InvalidAccount)
+    );
+    warp(&mut c, consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "last recount");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle (fails: 0%)");
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP");
+}
+
+#[test]
+fn a_bag_moved_between_checks_of_different_slots_does_not_count_twice() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 30_000_000);
+    let (b, b_tok) = holder(&c, &k, 0);
+    let (h, h_tok) = holder(&c, &k, 1_000_000);
+    let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a (30M = 3%)");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b (the same 30M)");
+    shift(&c, &b_tok, &a_tok, 30_000_000);
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+
+    // The old race: a is checked while it holds the bag, the bag hops to b, b is checked in a LATER slot. Both
+    // records keep 30M (6% on paper, a rename would pass) - but settle counts only this slot's checks.
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "check a (holds 30M)");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    next_slot(&mut c);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(b, b_tok)])])), "check b (holds 30M), next slot");
+    assert_eq!(total_of(&c, &p0), 60_000_000, "both records still say 30M");
+    assert_eq!(c.process_instruction(&settle_ix(&k, &[p0])).program_result, custom(E::NotRechecked), "a was not checked in this slot");
+
+    // Checked together in one slot, the bag is only in one wallet.
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "check both in one slot");
     ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle");
     assert_eq!(get(&c, &p0).data[state::proposal::STATUS], state::STATUS_LOST, "3% counted, not 6%");
     assert_eq!(coin_field_u64(&c, &k, state::coin::LEADER_TOTAL), 30_000_000 * TOKENS);
-    // Refund is permissionless but pays only the voter's own token account.
-    let mut ix = close_vote_ix(&k, 1, &b, &p0);
-    ix.accounts[5] = AccountMeta::new(h_tok, false);
-    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidAccount));
-    ok(&c.process_instruction(&close_vote_ix(&k, 1, &b, &p0)), "refund b");
-    assert_eq!(amount_of(&c, &b_tok), 30_000_000 * TOKENS);
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP");
+}
+
+#[test]
+fn only_the_crank_settles_and_an_unsettled_round_expires_with_nothing_passed() {
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 60_000_000);
+    let (ix, p0) = propose_ix(&k, &a, &a_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a 6%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    // The reviewer's attack needs to run the final checks and the settle itself: anyone but the crank is refused.
+    let stranger = Pubkey::new_unique();
+    put(&c, stranger, sol_account(SOL));
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "recount (anyone)");
+    assert_eq!(c.process_instruction(&settle_by(&k, &stranger, &[p0])).program_result, custom(E::NotCrank));
+    // The crank stops: after the expiry anyone closes the round, and nothing passes (6% would have).
+    warp(&mut c, consts::SETTLE_EXPIRE_SECS);
+    ok(&c.process_instruction(&settle_by(&k, &stranger, &[p0])), "expire the round");
+    assert_eq!(get(&c, &p0).data[state::proposal::STATUS], state::STATUS_LOST);
+    assert_eq!(metadata_name_symbol(&c, &k).1, "TRUMP", "nothing passed");
+    assert_eq!(get(&c, &k.coin).data[state::coin::ROUND_OPEN], 0);
+}
+
+#[test]
+fn a_vote_needs_a_million_tokens_and_a_full_round_takes_bigger_holders() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (h, h_tok) = holder(&c, &k, 2_000_000);
+    let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    let (small, small_tok) = holder(&c, &k, 999_999);
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &small, &small_tok, &p0)).program_result, custom(E::NotHolder), "under 0.1% can't vote");
+    // One 1M bag passed through wallet after wallet fills the round.
+    let (first, first_tok) = holder(&c, &k, 1_000_000);
+    let mut fillers = vec![(first, first_tok)];
+    ok(&c.process_instruction(&vote_ix(&k, 1, &first, &first_tok, &p0)), "filler 0");
+    for i in 1..consts::MAX_ROUND_VOTES {
+        let (w, w_tok) = holder(&c, &k, 0);
+        let (prev, prev_tok) = fillers[fillers.len() - 1];
+        shift(&c, &prev_tok, &w_tok, 1_000_000);
+        let _ = prev;
+        ok(&c.process_instruction(&vote_ix(&k, 1, &w, &w_tok, &p0)), &format!("filler {i}"));
+        fillers.push((w, w_tok));
+    }
+    assert_eq!(state::read_u32(&get(&c, &k.coin).data, state::coin::ROUND_VOTES), consts::MAX_ROUND_VOTES);
+    let (b, b_tok) = holder(&c, &k, 5_000_000);
+    assert_eq!(c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)).program_result, custom(E::RoundFull), "full: name a vote to replace");
+    // The last filler still holds the bag (1M < 5M): replaceable. Filler 0 holds nothing: replaceable too.
+    let (holding, holding_tok) = fillers[fillers.len() - 1];
+    let (b2, b2_tok) = holder(&c, &k, 1_000_000);
+    assert_eq!(c.process_instruction(&vote_replacing(&k, 1, &b2, &b2_tok, &p0, &holding, &holding_tok, &p0)).program_result,
+        custom(E::RoundFull), "only a vote whose wallet holds LESS gives way");
+    let before = total_of(&c, &p0);
+    ok(&c.process_instruction(&vote_replacing(&k, 1, &b, &b_tok, &p0, &first, &first_tok, &p0)), "b replaces an emptied filler");
+    assert_eq!(get(&c, &vote_pda(&k, 1, &first).0).lamports, 0, "the replaced record closed");
+    assert_eq!(total_of(&c, &p0), before - 1_000_000 + 5_000_000);
+    assert_eq!(state::read_u32(&get(&c, &k.coin).data, state::coin::ROUND_VOTES), consts::MAX_ROUND_VOTES);
+}
+
+#[test]
+fn the_reviewers_same_slot_hop_no_longer_passes() {
+    // a votes 3%, hands the bag to b, b votes. In ONE slot the attacker re-checks a, moves the bag, re-checks b and
+    // settles: the settle is refused (not the crank); the crank's own bundle re-checks both in its slot and counts 3%.
+    use mutare_program::error::MutareError as E;
+    let mut c = ctx();
+    put_wsol_mint(&c);
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    let (a, a_tok) = holder(&c, &k, 30_000_000);
+    let (b, b_tok) = holder(&c, &k, 0);
+    let (h, h_tok) = holder(&c, &k, 1_000_000);
+    let (ix, p0) = propose_ix(&k, &h, &h_tok, 1, 0, b"Make America", b"MAGA");
+    ok(&c.process_instruction(&ix), "propose");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote a");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    ok(&c.process_instruction(&vote_ix(&k, 1, &b, &b_tok, &p0)), "vote b (same bag)");
+    shift(&c, &b_tok, &a_tok, 30_000_000);
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    let attacker = Pubkey::new_unique();
+    put(&c, attacker, sol_account(SOL));
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "attacker checks a (holds 30M)");
+    shift(&c, &a_tok, &b_tok, 30_000_000);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(b, b_tok)])])), "attacker checks b (holds 30M), same slot");
+    assert_eq!(c.process_instruction(&settle_by(&k, &attacker, &[p0])).program_result, custom(E::NotCrank), "6% on paper, but not the crank");
+    // The crank's bundle, same slot: both re-checked; the bag is in b only.
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok), (b, b_tok)])])), "crank re-checks every vote");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "crank settles");
+    assert_eq!(coin_field_u64(&c, &k, state::coin::LEADER_TOTAL), 30_000_000 * TOKENS, "3% counted, not 6%");
+    assert_eq!(get(&c, &p0).data[state::proposal::STATUS], state::STATUS_LOST);
 }
 
 #[test]
@@ -743,23 +870,22 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     // 6% is enough for a rename but not for a pool move.
     let (ix, p0) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &stock);
     ok(&c.process_instruction(&ix), "propose pool move");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &a, &a_tok, &p0)), "vote 5.9%");
-    warp(&mut c, consts::ROUND_SECS);
-    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 5.9% (fails)");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 6%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "recount");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 6% (fails)");
     assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_NONE);
-    ok(&c.process_instruction(&close_vote_ix(&k, 1, &a, &p0)), "refund a");
-    ok(&c.process_instruction(&close_proposal_ix(&k, &a, &p0, 1)), "stake back");
-    assert_eq!(amount_of(&c, &a_tok), 60_000_000 * TOKENS);
 
     // 11% passes: the coin enters the move.
     let (ix, q0) = repool_propose_ix(&k, &a, &a_tok, 2, 0, &stock);
     ok(&c.process_instruction(&ix), "propose pool move again");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 2, &a, &a_tok, &q0)), "vote a");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 2, &b, &b_tok, &q0)), "vote b");
-    warp(&mut c, consts::ROUND_SECS);
+    ok(&c.process_instruction(&vote_ix(&k, 2, &a, &a_tok, &q0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote b");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
     let fee = ata(&k.coin, &wsol());
     put(&c, fee, token_account(&wsol(), &k.coin, SOL, true));
-    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 10.9% (passes)");
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(a, a_tok), (b, b_tok)])])), "recount");
+    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 11% (passes)");
     let coin = get(&c, &k.coin).data;
     assert_eq!(coin[state::coin::MOVE_STAGE], state::MOVE_PASSED);
     assert_eq!(&coin[state::coin::MOVE_TO], stock.as_ref());
@@ -781,7 +907,7 @@ fn pool_move_vote_passes_at_ten_percent_and_only_the_crank_moves_it() {
     let a_wsol = ata(&a, &wsol());
     put(&c, a_wsol, token_account(&wsol(), &a, 0, true));
     ok(&c.process_instruction(&claim_ix(&k, 2, &a, &a_wsol, &q0)), "claim pool-move reward");
-    assert_eq!(amount_of(&c, &a_wsol), SOL * 59 / 109);
+    assert_eq!(amount_of(&c, &a_wsol), SOL * 60 / 110);
 
     // The move's steps are the crank's only, and only in order.
     let swap = |signer: &Pubkey| {
@@ -919,7 +1045,7 @@ fn pool_move_swap_is_priced_by_pyth() {
 
 fn fees_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, fee_to: u8) -> (Instruction, Pubkey) {
     let (p, pb) = proposal_pda(k, round, index);
-    let mut data = vec![tag::PROPOSE, pb, vault_pda(&p).1, state::KIND_FEES, fee_to];
+    let mut data = vec![tag::PROPOSE, pb, state::KIND_FEES, fee_to];
     data.extend([5u8; 32]);
     (propose_with(k, proposer, proposer_token, p, data), p)
 }
@@ -996,19 +1122,19 @@ fn fee_direction_vote_and_holder_airdrop() {
     assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidFeeDirection));
     let (ix, p0) = fees_propose_ix(&k, &a, &a_tok, 1, 0, state::FEE_BURN);
     ok(&c.process_instruction(&ix), "propose: fees to buyback and burn");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 1, &a, &a_tok, &p0)), "vote 3.9%");
-    warp(&mut c, consts::ROUND_SECS);
-    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 3.9% (fails)");
+    ok(&c.process_instruction(&vote_ix(&k, 1, &a, &a_tok, &p0)), "vote 4%");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 1, &[(p0, vec![(a, a_tok)])])), "recount");
+    ok(&c.process_instruction(&settle_ix(&k, &[p0])), "settle at 4% (fails)");
     assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_HOLDERS);
-    ok(&c.process_instruction(&close_vote_ix(&k, 1, &a, &p0)), "refund a");
-    ok(&c.process_instruction(&close_proposal_ix(&k, &a, &p0, 1)), "stake back");
     warp(&mut c, consts::COOLDOWN_SECS);
     let (ix, q0) = fees_propose_ix(&k, &a, &a_tok, 2, 0, state::FEE_BURN);
     ok(&c.process_instruction(&ix), "propose again");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 2, &a, &a_tok, &q0)), "vote a");
-    ok(&c.process_instruction(&vote_ix(&c, &k, 2, &b, &b_tok, &q0)), "vote b");
-    warp(&mut c, consts::ROUND_SECS);
-    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 6.9% (passes)");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &a, &a_tok, &q0)), "vote a");
+    ok(&c.process_instruction(&vote_ix(&k, 2, &b, &b_tok, &q0)), "vote b");
+    warp(&mut c, consts::ROUND_SECS + consts::CHECK_SECS);
+    ok(&c.process_instruction(&recount_ix(&k, 2, &[(q0, vec![(a, a_tok), (b, b_tok)])])), "recount");
+    ok(&c.process_instruction(&settle_ix(&k, &[q0])), "settle at 7% (passes)");
     assert_eq!(get(&c, &k.coin).data[state::coin::FEE_TO], state::FEE_BURN);
     set_pot(&c, &k, SOL);
     assert_eq!(c.process_instruction(&airdrop_ix(&k, &crank, &[(h1, SOL)])).program_result, custom(E::InvalidFeeDirection), "no airdrop once fees go to burn");

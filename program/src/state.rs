@@ -3,9 +3,9 @@
 //! Coin      (seeds `["coin", mint]`, owned by this program). Also the authority of everything the coin owns:
 //!           Metaplex update authority, pool creator (owner of the liquidity position), every vote vault.
 //! Proposal  (seeds `["proposal", coin, round_le_u64, index_le_u32]`, owned by this program).
-//! Vault     (seeds `["vault", proposal]`, proposals of PROPOSAL_LEN) - an SPL token account of the coin, authority =
-//!           the coin PDA: it holds the proposer's stake and every vote's tokens until they are returned.
-//! Vote      (seeds `["vote", coin, round, voter]`, owned by this program): one voter's tokens in one proposal.
+//! Vote      (seeds `["vote", coin, round, voter]`, owned by this program): one wallet's vote in one proposal (its
+//!           balance; nothing leaves the wallet).
+//! (Vault `["vault", proposal]`: the token account of the 496-byte proposals of 2026-12-07, whose votes locked tokens.)
 //! Asset     (seeds `["asset", asset_mint]`, owned by this program): one pair asset a coin may launch against or move
 //!           to. Added by the admin; its reference price kept fresh by the crank (used for launch start prices).
 //! Agent     (seeds `["agent", mint]`) - a plain system account (no data) used only during a pool move: it holds the
@@ -30,11 +30,11 @@ pub const COIN_LEN_V2: usize = 344;
 pub const ASSET_LEN: usize = 128;
 pub const TICKET_SEED: &[u8] = b"ticket";
 pub const VAULT_SEED: &[u8] = b"vault";
-/// Proposals whose votes lock their tokens in the proposal's vault (and whose proposer stakes MIN_PROPOSER_TOKENS).
-pub const PROPOSAL_LEN: usize = 496;
-/// Older proposals (votes read from wallets, nothing locked): still readable for refunds, claims and closing; a round
-/// still open with them counts them as 0.
-pub const PROPOSAL_LEN_V2: usize = 488;
+/// Votes are wallet balances, checked in the settle's slot (same-slot recount fields).
+pub const PROPOSAL_LEN: usize = 488;
+/// 2026-12-07's proposals whose votes locked tokens (never on mainnet; devnet ones are settled and returned): readable.
+pub const PROPOSAL_LEN_LOCKED: usize = 496;
+/// Proposals made before the same-slot vote checks: still readable for refunds, claims and closing.
 pub const PROPOSAL_LEN_V1: usize = 464;
 pub const VOTE_LEN: usize = 120;
 
@@ -74,8 +74,10 @@ pub mod coin {
     pub const POOL_MOVES: Range<usize> = 268..272;
     /// Where the coin's directed share of fees goes (FEE_*), chosen at launch, changed by a fee-direction vote.
     pub const FEE_TO: usize = 267;
-    /// v1 only (moved to POT_BY by `migrate`).
+    /// v1 only (moved to POT_BY by `migrate`, which zeroes it).
     pub const POT: Range<usize> = 272..280;
+    /// u32 (reuses the v1 POT bytes): vote records in the open round, at most MAX_ROUND_VOTES. Reset when a round opens.
+    pub const ROUND_VOTES: Range<usize> = 272..276;
     /// Per pair asset (slot i belongs to the asset in BOOK_ASSET slot i): fees promised to winning voters not yet
     /// claimed, and directed fees waiting for the next buyback / airdrop. Kept per asset because a pool move changes
     /// the asset and the old asset's fee account keeps what it owes. A slot whose two books are both zero is free.
@@ -138,8 +140,6 @@ pub mod proposal {
     pub const CHECK_SLOT: Range<usize> = 464..472;
     pub const CHECKED: Range<usize> = 472..476;
     pub const CHECK_TOTAL: Range<usize> = 480..488;
-    /// PROPOSAL_LEN only: the proposer's tokens locked in the vault (MIN_PROPOSER_TOKENS), 0 once returned.
-    pub const STAKE: Range<usize> = 488..496;
 }
 pub const KIND_RENAME: u8 = 0;
 pub const KIND_REPOOL: u8 = 1;
@@ -164,8 +164,7 @@ pub mod vote {
     pub const CHECKED_SLOT: Range<usize> = 2..8;
     pub const PROPOSAL: Range<usize> = 8..40;
     pub const VOTER: Range<usize> = 40..72;
-    /// The voter's counted tokens. A proposal of PROPOSAL_LEN: the tokens locked in its vault. Older proposals: the
-    /// wallet balance read when it voted, only lowered after that by `recount`.
+    /// The voter's counted balance: set to the wallet's balance when it votes, only LOWERED after that by `recount`.
     pub const AMOUNT: Range<usize> = 72..80;
     pub const ROUND: Range<usize> = 80..88;
     /// The token account the balance is read from (the voter's own account of the coin).

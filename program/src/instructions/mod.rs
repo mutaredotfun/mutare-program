@@ -11,6 +11,7 @@ pub mod repool_withdraw;
 pub mod repool_cancel;
 pub mod settle;
 pub mod vote;
+pub mod recount;
 pub mod airdrop;
 pub mod buyback;
 pub mod migrate;
