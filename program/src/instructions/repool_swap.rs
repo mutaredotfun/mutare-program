@@ -1,14 +1,19 @@
 //! `repool_swap` (crank, step 2 of a pool move): the crank buys the agent's old pair asset for the new one. It takes
 //! everything the agent holds of the old asset and pays `amount` of the new asset into the agent. The price is NOT the
-//! crank's word: both assets are valued with their Pyth price (verified, recent), and the crank must pay at least
-//! (100% - MAX_SWAP_SHORTFALL_BPS) of the value it takes. The coin then waits at stage SWAPPED for the new pool.
+//! crank's word: both assets are valued from their on-chain price source - a Pyth price (verified, recent), or for a
+//! tokenized stock without one, the average price of its reference Raydium pool (`util::raydium_twap`) - and the
+//! crank must pay at least (100% - MAX_SWAP_SHORTFALL_BPS) of the value it takes. The coin then waits at stage
+//! SWAPPED for the new pool.
 //!
 //! Accounts: 0 crank [signer], 1 coin [writable], 2 agent, 3 agent's old-asset account [writable],
 //!           4 crank's old-asset account [writable], 5 old asset mint, 6 old asset token program,
 //!           7 crank's new-asset account [writable], 8 agent's new-asset account [writable] (its ATA),
-//!           9 new asset mint, 10 new asset token program, 11 old asset Pyth price, 12 new asset Pyth price,
-//!           13 old asset record, 14 new asset record (`["asset", mint]`; both need a Pyth feed). A tokenized stock with
-//!           a share multiplier (Token-2022 scaled UI amount) is valued per share, as Pyth prices it.
+//!           9 new asset mint, 10 new asset token program, 11 old asset price, 12 new asset price, 13 old asset
+//!           record, 14 new asset record (`["asset", mint]`; both need a price source). An asset's price account is
+//!           its Pyth PriceUpdateV2, or for a Raydium-priced stock its reference pool; then, for each Raydium-priced
+//!           asset (old first), 2 more accounts: the pool's observation account and the Pyth price of the pool's quote
+//!           (USDC/USD or SOL/USD). A Pyth-priced tokenized stock with a share multiplier (Token-2022 scaled UI
+//!           amount) is valued per share, as Pyth prices it.
 //! Data:     amount u64 (of the new asset).
 
 use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
@@ -22,7 +27,7 @@ use crate::{
 
 pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::log("Instruction: PoolMoveSwap");
-    let [crank, coin, agent, agent_old, crank_old, old_mint, old_program, crank_new, agent_new, new_mint, new_program, old_feed, new_feed, old_asset, new_asset, ..] = accounts else {
+    let [crank, coin, agent, agent_old, crank_old, old_mint, old_program, crank_new, agent_new, new_mint, new_program, old_feed, new_feed, old_asset, new_asset, extra @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let mut off = 0;
@@ -59,16 +64,14 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !new_a.enabled {
         return Err(MutareError::InvalidPoolAsset.into());
     }
-    let (old_price, old_expo) = util::pyth_price(old_feed, &old_a.feed.ok_or(MutareError::InvalidPoolAsset)?)?;
-    let (new_price, new_expo) = util::pyth_price(new_feed, &new_a.feed.ok_or(MutareError::InvalidPoolAsset)?)?;
-    let value = |amount: u64, price: i64, expo: i32, decimals: u8, shares: f64| {
-        amount as f64 * shares * price as f64 * 10f64.powi(expo - decimals as i32)
-    };
-    let taken = value(held, old_price, old_expo, util::mint_decimals(old_mint)?, util::ui_multiplier(old_mint)?);
+    // USD per raw unit of each side, from its own price source.
+    let (old_usd, used) = util::usd_per_raw(&old_a, old_mint, old_feed, extra)?;
+    let (new_usd, _) = util::usd_per_raw(&new_a, new_mint, new_feed, &extra[used..])?;
+    let taken = held as f64 * old_usd;
     // Anyone may run the move after MOVE_OPEN_SECS: a caller other than the crank must pay nearly the full value.
     let shortfall = if crank.address() == &consts::CRANK { consts::MAX_SWAP_SHORTFALL_BPS } else { consts::OPEN_SWAP_SHORTFALL_BPS };
     let fair = |received: u64| -> Result<(), ProgramError> {
-        let paid = value(received, new_price, new_expo, util::mint_decimals(new_mint)?, util::ui_multiplier(new_mint)?);
+        let paid = received as f64 * new_usd;
         if paid * 10_000.0 < taken * (10_000 - shortfall) as f64 {
             return Err(MutareError::UnfairSwap.into());
         }

@@ -1257,3 +1257,208 @@ fn moved_pool_keeps_the_old_pool_shape() {
     // a full-range old pool stays (effectively) full range
     assert!(new_lower_bound(old_price, consts::MIN_SQRT_PRICE as f64 / old_price as f64) <= consts::MIN_SQRT_PRICE * 2);
 }
+
+// ---- Stocks priced by their reference Raydium pool (no Pyth feed) ----
+
+/// A Raydium CLMM pool of (mint0, mint1) and its observation account holding `records` (timestamp, tick_cumulative)
+/// in ring order, `newest` the index of the latest one.
+fn put_raydium(c: &Ctx, pool: Pubkey, obs: Pubkey, mint0: &Pubkey, mint1: &Pubkey, records: &[(u32, i64)], newest: u16) {
+    let mut p = vec![0u8; 1544];
+    p[..8].copy_from_slice(&consts::RAYDIUM_POOL_DISCRIMINATOR);
+    p[73..105].copy_from_slice(mint0.as_ref());
+    p[105..137].copy_from_slice(mint1.as_ref());
+    p[201..233].copy_from_slice(obs.as_ref());
+    put(c, pool, Account { lamports: SOL, data: p, owner: pk(&consts::RAYDIUM_CLMM), executable: false, rent_epoch: 0 });
+    let mut o = vec![0u8; 4483];
+    o[..8].copy_from_slice(&consts::RAYDIUM_OBSERVATION_DISCRIMINATOR);
+    o[8] = 1;
+    o[17..19].copy_from_slice(&newest.to_le_bytes());
+    o[19..51].copy_from_slice(pool.as_ref());
+    for (i, (t, cum)) in records.iter().enumerate() {
+        let at = 51 + 44 * i;
+        o[at..at + 4].copy_from_slice(&t.to_le_bytes());
+        o[at + 4..at + 12].copy_from_slice(&cum.to_le_bytes());
+    }
+    put(c, obs, Account { lamports: SOL, data: o, owner: pk(&consts::RAYDIUM_CLMM), executable: false, rent_epoch: 0 });
+}
+
+/// 100 records 15 s apart at a constant `tick`, the newest `age` seconds ago, stored as a ring whose newest is at `newest`.
+fn history(now: i64, age: i64, tick: i64, newest: usize) -> Vec<(u32, i64)> {
+    let mut ring = vec![(0u32, 0i64); 100];
+    for k in 0..100usize {
+        let t = (now - age - 15 * (99 - k) as i64) as u32; // k = 99 is the newest
+        ring[(newest + 1 + k) % 100] = (t, tick * 15 * k as i64);
+    }
+    ring
+}
+
+fn set_asset_ix(admin: &Pubkey, mint: &Pubkey, enabled: u8, feed: [u8; 32], kind: Option<u8>, pool: Option<Pubkey>) -> Instruction {
+    let mut data = vec![tag::SET_ASSET, enabled];
+    data.extend(feed);
+    data.extend(kind);
+    let mut accounts = vec![AccountMeta::new(*admin, true), AccountMeta::new(asset_pda(mint), false)];
+    accounts.extend(pool.map(|p| AccountMeta::new_readonly(p, false)));
+    Instruction::new_with_bytes(pid(), &data, accounts)
+}
+
+#[test]
+fn a_stock_without_pyth_is_priced_by_its_raydium_pools_average() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    put_wsol_mint(&c);
+    let stock = stock();
+    let mut sm = vec![0u8; 82];
+    sm[44] = 6;
+    sm[45] = 1;
+    put(&c, stock, Account { lamports: SOL, data: sm, owner: token_program(), executable: false, rent_epoch: 0 });
+    let usdc = pk(&consts::USDC);
+    let now = c.mollusk.sysvars.clock.unix_timestamp;
+    // The stock trades at $2.00 in its reference pool (tick 6932: 1.0001^6932 = 2.00004 USDC per stock, both 6 decimals).
+    let (pool, obs) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_raydium(&c, pool, obs, &stock, &usdc, &history(now, 30, 6932, 37), 37);
+    let admin = pk(&consts::ADMIN);
+    put(&c, admin, sol_account(SOL));
+    ok(&c.process_instruction(&set_asset_ix(&admin, &stock, 1, pool.to_bytes(), Some(state::PRICE_RAYDIUM), Some(pool))), "set the reference pool");
+    assert_eq!(get(&c, &asset_pda(&stock)).data[state::asset::PRICE_KIND], state::PRICE_RAYDIUM);
+
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (cpool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &cpool, &a_vault)), "register_pool");
+    let mut coin = get(&c, &k.coin);
+    coin.data[state::coin::MOVE_STAGE] = state::MOVE_WITHDRAWN;
+    coin.data[state::coin::MOVE_TO].copy_from_slice(stock.as_ref());
+    put(&c, k.coin, coin);
+    let agent = Pubkey::find_program_address(&[state::AGENT_SEED, k.mint.as_ref()], &pid()).0;
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(10 * SOL));
+    put(&c, ata(&agent, &wsol()), token_account(&wsol(), &agent, 2 * SOL, true));
+    put(&c, ata(&crank, &wsol()), token_account(&wsol(), &crank, 0, true));
+    put(&c, ata(&crank, &stock), token_account(&stock, &crank, 1_000_000_000, false));
+    put(&c, ata(&agent, &stock), token_account(&stock, &agent, 0, false));
+    let (sol_feed, usdc_feed) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_price(&c, sol_feed, SOL_FEED, 6_860_000_000, -8, now); // SOL $68.60
+    put_price(&c, usdc_feed, consts::USDC_USD_FEED, 100_000_000, -8, now); // USDC $1.00
+    let swap = |amount: u64, new_price: Pubkey, o: Pubkey, quote_price: Pubkey| {
+        Instruction::new_with_bytes(
+            pid(),
+            &[&[tag::REPOOL_SWAP][..], &amount.to_le_bytes()].concat(),
+            vec![
+                AccountMeta::new(crank, true),
+                AccountMeta::new(k.coin, false),
+                AccountMeta::new_readonly(agent, false),
+                AccountMeta::new(ata(&agent, &wsol()), false),
+                AccountMeta::new(ata(&crank, &wsol()), false),
+                AccountMeta::new_readonly(wsol(), false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new(ata(&crank, &stock), false),
+                AccountMeta::new(ata(&agent, &stock), false),
+                AccountMeta::new_readonly(stock, false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(sol_feed, false),
+                AccountMeta::new_readonly(new_price, false),
+                AccountMeta::new_readonly(asset_pda(&wsol()), false),
+                AccountMeta::new_readonly(asset_pda(&stock), false),
+                AccountMeta::new_readonly(o, false),
+                AccountMeta::new_readonly(quote_price, false),
+            ],
+        )
+    };
+    // 2 SOL = $137.20 = 68.6 stock at $2.00. Underpaying is refused.
+    assert_eq!(c.process_instruction(&swap(60_000_000, pool, obs, usdc_feed)).program_result, custom(E::UnfairSwap));
+    // The price account must be the asset's reference pool, with that pool's own history and the USDC/USD price.
+    let (other, other_obs) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_raydium(&c, other, other_obs, &stock, &usdc, &history(now, 30, 9000, 0), 0);
+    assert_eq!(c.process_instruction(&swap(68_000_000, other, other_obs, usdc_feed)).program_result, custom(E::BadPrice));
+    assert_eq!(c.process_instruction(&swap(68_000_000, pool, other_obs, usdc_feed)).program_result, custom(E::BadPrice));
+    assert_eq!(c.process_instruction(&swap(68_000_000, pool, obs, sol_feed)).program_result, custom(E::BadPrice));
+    // A stale pool (newest record over MAX_TWAP_AGE_SECS old) and a history shorter than the window are refused.
+    put_raydium(&c, pool, obs, &stock, &usdc, &history(now, consts::MAX_TWAP_AGE_SECS + 1, 6932, 37), 37);
+    assert_eq!(c.process_instruction(&swap(68_000_000, pool, obs, usdc_feed)).program_result, custom(E::BadPrice));
+    let mut short = vec![(0u32, 0i64); 100];
+    short[0] = ((now - 40) as u32, 0);
+    short[1] = ((now - 10) as u32, 6932 * 30);
+    put_raydium(&c, pool, obs, &stock, &usdc, &short, 1);
+    assert_eq!(c.process_instruction(&swap(68_000_000, pool, obs, usdc_feed)).program_result, custom(E::BadPrice));
+    // The price is the AVERAGE: a pool pushed to $4 for the last 15 s of the 60 s window averages to ~$2.38 - not $4 -
+    // and the price pushed inside the transaction (the pool's current tick) is never read at all.
+    let mut spiked = history(now, 30, 6932, 37);
+    let (t, cum) = spiked[37];
+    spiked[37] = (t, cum - 6932 * 15 + 13863 * 15); // the last segment held tick 13863 (= $4.00)
+    put_raydium(&c, pool, obs, &stock, &usdc, &spiked, 37);
+    // At ~$2.38 the fair amount is ~57.6 stock: 68.6 at the clean $2.00 would now be overpaid, 50 is refused.
+    assert_eq!(c.process_instruction(&swap(50_000_000, pool, obs, usdc_feed)).program_result, custom(E::UnfairSwap));
+    put_raydium(&c, pool, obs, &stock, &usdc, &history(now, 30, 6932, 37), 37);
+    ok(&c.process_instruction(&swap(68_000_000, pool, obs, usdc_feed)), "fair swap priced by the pool's average");
+    assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_SWAPPED);
+    assert_eq!(amount_of(&c, &ata(&agent, &stock)), 68_000_000);
+}
+
+#[test]
+fn set_asset_checks_the_reference_pool_and_remove_asset_returns_the_rent() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    let stock = stock();
+    let usdc = pk(&consts::USDC);
+    let now = c.mollusk.sysvars.clock.unix_timestamp;
+    let admin = pk(&consts::ADMIN);
+    put(&c, admin, sol_account(SOL));
+    let (pool, obs) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_raydium(&c, pool, obs, &usdc, &stock, &history(now, 30, -6932, 5), 5); // the stock as mint_1
+    // Not the admin; a pool of another token; a pool not owned by Raydium; a feed that is not the pool: refused.
+    let someone = Pubkey::new_unique();
+    put(&c, someone, sol_account(SOL));
+    assert_eq!(c.process_instruction(&set_asset_ix(&someone, &stock, 1, pool.to_bytes(), Some(1), Some(pool))).program_result, custom(E::NotAdmin));
+    let (wrong, wrong_obs) = (Pubkey::new_unique(), Pubkey::new_unique());
+    put_raydium(&c, wrong, wrong_obs, &usdc, &Pubkey::new_unique(), &history(now, 30, 1, 0), 0);
+    assert_eq!(c.process_instruction(&set_asset_ix(&admin, &stock, 1, wrong.to_bytes(), Some(1), Some(wrong))).program_result, custom(E::BadPrice));
+    let mut fake = get(&c, &pool);
+    fake.owner = Pubkey::new_unique();
+    let fake_pool = Pubkey::new_unique();
+    put(&c, fake_pool, fake);
+    assert_eq!(c.process_instruction(&set_asset_ix(&admin, &stock, 1, fake_pool.to_bytes(), Some(1), Some(fake_pool))).program_result, custom(E::BadPrice));
+    assert_eq!(c.process_instruction(&set_asset_ix(&admin, &stock, 1, [7u8; 32], Some(1), Some(pool))).program_result, custom(E::BadPrice));
+    ok(&c.process_instruction(&set_asset_ix(&admin, &stock, 1, pool.to_bytes(), Some(1), Some(pool))), "reference pool set");
+    // The old two-field form still sets a Pyth feed (kind back to Pyth).
+    ok(&c.process_instruction(&set_asset_ix(&admin, &stock, 1, STOCK_FEED, None, None)), "pyth feed");
+    assert_eq!(get(&c, &asset_pda(&stock)).data[state::asset::PRICE_KIND], state::PRICE_PYTH);
+
+    // remove_asset: admin only, and only a disabled asset; the rent goes to the admin.
+    let remove = |who: &Pubkey| Instruction::new_with_bytes(pid(), &[tag::REMOVE_ASSET], vec![AccountMeta::new(*who, true), AccountMeta::new(asset_pda(&stock), false)]);
+    assert_eq!(c.process_instruction(&remove(&admin)).program_result, custom(E::InvalidPoolAsset));
+    ok(&c.process_instruction(&set_asset_ix(&admin, &stock, 0, [0u8; 32], None, None)), "disable");
+    assert_eq!(c.process_instruction(&remove(&someone)).program_result, custom(E::NotAdmin));
+    let (before, rent) = (get(&c, &admin).lamports, get(&c, &asset_pda(&stock)).lamports);
+    ok(&c.process_instruction(&remove(&admin)), "remove");
+    assert_eq!(get(&c, &asset_pda(&stock)).lamports, 0, "record closed");
+    assert_eq!(get(&c, &admin).lamports, before + rent, "its rent back to the admin");
+}
+
+#[test]
+fn a_coin_on_a_pair_that_gained_a_price_can_vote_to_move() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    put_wsol_mint(&c);
+    let stock = stock();
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &pool, &a_vault)), "register_pool");
+    // The coin sits on the stock, launched while the stock had no price (pair not movable).
+    let mut coin = get(&c, &k.coin);
+    coin.data[state::coin::QUOTE].copy_from_slice(stock.as_ref());
+    coin.data[state::coin::QUOTE_MOVABLE] = 0;
+    put(&c, k.coin, coin);
+    let (a, a_tok) = holder(&c, &k, 60_000_000);
+    let (ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset), "pair not movable yet");
+    // A record of another asset doesn't count.
+    let (mut ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
+    ix.accounts.push(AccountMeta::new_readonly(asset_pda(&wsol()), false));
+    assert_eq!(c.process_instruction(&ix).program_result, custom(E::InvalidPoolAsset));
+    // The stock has a price source now (its record shows it): the move can be proposed and the coin is marked movable.
+    let (mut ix, _) = repool_propose_ix(&k, &a, &a_tok, 1, 0, &wsol());
+    ix.accounts.push(AccountMeta::new_readonly(asset_pda(&stock), false));
+    ok(&c.process_instruction(&ix), "propose the move off the now-priced pair");
+    assert_eq!(get(&c, &k.coin).data[state::coin::QUOTE_MOVABLE], 1);
+}

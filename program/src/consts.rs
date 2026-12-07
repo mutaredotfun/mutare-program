@@ -141,6 +141,30 @@ pub const PRICE_UPDATE_DISCRIMINATOR: [u8; 8] = [34, 241, 35, 99, 157, 126, 244,
 pub const MAX_PRICE_AGE_SECS: i64 = 3_600;
 #[cfg(feature = "mainnet")]
 pub const MAX_PRICE_AGE_SECS: i64 = 60;
+/// Raydium concentrated-liquidity (CLMM) program: a tokenized stock without a Pyth price is priced from its
+/// reference pool's own on-chain price history (ObservationState: up to 100 records, written by swaps at most every
+/// 15 s with the tick that held BEFORE the swap, so a price pushed inside a transaction never reaches it).
+#[cfg(feature = "devnet")]
+pub const RAYDIUM_CLMM: Address = Address::from_str_const("devi51mZmdwUJGU9hjN27vEz64Gps7uUefqxg27EAtH");
+#[cfg(feature = "mainnet")]
+pub const RAYDIUM_CLMM: Address = Address::from_str_const("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
+pub const RAYDIUM_POOL_DISCRIMINATOR: [u8; 8] = [247, 237, 227, 245, 215, 195, 222, 70];
+pub const RAYDIUM_OBSERVATION_DISCRIMINATOR: [u8; 8] = [122, 174, 197, 53, 129, 9, 165, 132];
+/// A reference pool must quote the stock in USDC or SOL; their USD price comes from Pyth (SOL/USD, USDC/USD).
+#[cfg(feature = "devnet")]
+pub const USDC: Address = Address::from_str_const("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+#[cfg(feature = "mainnet")]
+pub const USDC: Address = Address::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+pub const SOL_USD_FEED: [u8; 32] = [239, 13, 139, 111, 218, 44, 235, 164, 29, 161, 93, 64, 149, 209, 218, 57, 42, 13, 47, 142, 208, 198, 199, 188, 15, 76, 250, 200, 194, 128, 181, 109];
+pub const USDC_USD_FEED: [u8; 32] = [234, 160, 32, 198, 28, 196, 121, 113, 40, 19, 70, 28, 225, 83, 137, 74, 150, 166, 192, 11, 33, 237, 12, 252, 39, 152, 209, 249, 169, 233, 201, 74];
+/// The pool price is averaged over this window, ending at the pool's newest history record.
+#[cfg(feature = "devnet")]
+pub const TWAP_SECS: u32 = 60;
+#[cfg(feature = "mainnet")]
+pub const TWAP_SECS: u32 = 1_200;
+/// The pool's newest history record may be at most this old (a pool nobody trades has a stale price).
+pub const MAX_TWAP_AGE_SECS: i64 = 6 * 3_600;
+
 /// The crank must pay at least (100% - this) of the oracle value of what it takes in a pool move's swap.
 pub const MAX_SWAP_SHORTFALL_BPS: u64 = 200;
 /// The same, for anyone other than the crank running a move after MOVE_OPEN_SECS (no profit from an open move).

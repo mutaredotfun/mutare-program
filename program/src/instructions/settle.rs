@@ -13,10 +13,11 @@
 //!   - a pool move: the coin enters the move (stage PASSED) - the crank then withdraws, swaps and opens the new pool -
 //!     and cools down for REPOOL_COOLDOWN_SECS.
 //!
-//! Accounts: 0 the crank [signer] (anyone, after the expiry), then 1 coin [writable], 2 mint, 2 metadata [writable], 3 the coin's fee account (its ATA for its pair asset;
-//!           may not exist yet), the Metaplex token metadata program, the SPL Memo program (the transaction gets a
-//!           plain-words memo), then every proposal of the round [writable], in index order, then optionally the
-//!           target asset's record (a pool move's memo names the asset by its symbol).
+//! Accounts: 0 the crank [signer] (anyone, after the expiry), 1 coin [writable], 2 mint, 3 metadata [writable],
+//!           4 the coin's fee account (its ATA for its pair asset; may not exist yet), 5 the Metaplex token metadata
+//!           program, 6 the SPL Memo program (the transaction gets a plain-words memo), then every proposal of the
+//!           round [writable], in index order, then optionally the target asset's record (a pool move's memo names
+//!           the asset by its symbol).
 //! Data:     none.
 
 use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};

@@ -93,8 +93,11 @@ pub mod asset {
     pub const ENABLED: usize = 2;
     pub const DECIMALS: usize = 3;
     pub const IS_2022: usize = 4;
+    /// How FEED prices the asset: PRICE_PYTH (a Pyth feed id) or PRICE_RAYDIUM (the address of its reference Raydium
+    /// CLMM pool against USDC or SOL, averaged over TWAP_SECS of the pool's own history). Byte 5 was padding (zero).
+    pub const PRICE_KIND: usize = 5;
     pub const MINT: Range<usize> = 8..40;
-    /// Pyth feed id (Pyth receiver PriceUpdateV2); all zero = no feed (launch only, no pool moves).
+    /// The price source (see PRICE_KIND); all zero = none (launch only, no pool moves).
     pub const FEED: Range<usize> = 40..72;
     /// u128: lamports per 10^decimals raw units of the asset, times 1e6. Set by the crank from the market.
     pub const REF_PRICE: Range<usize> = 72..88;
@@ -102,6 +105,8 @@ pub mod asset {
     pub const SYMBOL_LEN: usize = 96;
     pub const SYMBOL: Range<usize> = 97..107;
 }
+pub const PRICE_PYTH: u8 = 0;
+pub const PRICE_RAYDIUM: u8 = 1;
 pub const MOVE_NONE: u8 = 0;
 pub const MOVE_PASSED: u8 = 1;
 pub const MOVE_WITHDRAWN: u8 = 2;

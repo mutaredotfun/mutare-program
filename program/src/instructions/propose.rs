@@ -9,12 +9,14 @@
 //!           customizable pool address of the pair (`["cpool", max(mint, target), min(mint, target)]`): it must not exist.
 //!           A pool move only ever opens a concentrated pool in the coin's shape (its pair's one customizable pool): a
 //!           pair the coin had before, or whose pool someone created, can't be moved to (a full-range pool would cut
-//!           what holders can sell out for).
+//!           what holders can sell out for). 9 (pool move only, optional) the coin's CURRENT pair asset's record: a
+//!           coin launched against an asset that had no price source then (a stock, before its reference pool) can
+//!           move once the asset has one - this record shows it, and marks the coin's pair movable.
 //!           No fee: the proposer only pays the proposal's rent, returned by `close_proposal`.
 //! Data:     proposal_bump u8, kind u8, then
 //!           kind 0 (new name): name, symbol, uri (u8 len + bytes each), content_hash [32]
-//!           kind 1 (pool move): target asset mint [32] (an enabled asset with a Pyth feed, not the current one; the
-//!           coin's current pair must have a feed too), content_hash [32]
+//!           kind 1 (pool move): target asset mint [32] (an enabled asset with a price source, not the current one;
+//!           the coin's current pair must have one too), content_hash [32]
 //!           kind 2 (fee direction): fee_to u8 (FEE_DEV / FEE_BURN / FEE_HOLDERS, not the current one), content_hash [32].
 
 use pinocchio::{cpi::{Seed, Signer}, error::ProgramError, AccountView, ProgramResult};
@@ -60,6 +62,12 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if tmint != mint_addr || towner != *proposer.address() || tamount < consts::MIN_PROPOSER_TOKENS {
         return Err(MutareError::NotHolder.into());
     }
+    // A pool move from a pair that has gained a price source since the coin launched on it.
+    let pair_priced_now = kind == state::KIND_REPOOL
+        && match rest.get(2) {
+            Some(current) => util::asset_of(current, &util::quote_of(coin)?.0)?.feed.is_some(),
+            None => false,
+        };
 
     // The round this proposal joins (or opens).
     let now = util::now()?;
@@ -70,6 +78,9 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         }
         if d[state::coin::MOVE_STAGE] != state::MOVE_NONE {
             return Err(MutareError::MoveInProgress.into());
+        }
+        if pair_priced_now {
+            d[state::coin::QUOTE_MOVABLE] = 1;
         }
         if kind == state::KIND_REPOOL && (target == d[state::coin::QUOTE] || d[state::coin::QUOTE_MOVABLE] != 1) {
             return Err(MutareError::InvalidPoolAsset.into());

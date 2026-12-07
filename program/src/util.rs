@@ -173,7 +173,10 @@ pub struct Asset {
     pub enabled: bool,
     pub decimals: u8,
     pub is_2022: bool,
+    /// The price source (None = launch only): a Pyth feed id, or the reference Raydium pool's address (see `kind`).
     pub feed: Option<[u8; 32]>,
+    /// state::PRICE_PYTH or state::PRICE_RAYDIUM.
+    pub kind: u8,
     pub ref_price: u128,
     pub ref_at: i64,
     pub symbol: String,
@@ -195,6 +198,7 @@ pub fn asset_of(account: &AccountView, mint: &Address) -> Result<Asset, ProgramE
         decimals: d[state::asset::DECIMALS],
         is_2022: d[state::asset::IS_2022] == 1,
         feed: if feed == [0u8; 32] { None } else { Some(feed) },
+        kind: d[state::asset::PRICE_KIND],
         ref_price: state::read_u128(&d, state::asset::REF_PRICE),
         ref_at: state::read_i64(&d, state::asset::REF_AT),
         symbol: String::from_utf8_lossy(&d[state::asset::SYMBOL.start..state::asset::SYMBOL.start + n]).into_owned(),
@@ -368,6 +372,111 @@ pub fn pyth_price(feed: &AccountView, feed_id: &[u8; 32]) -> Result<(i64, i32), 
         return Err(MutareError::BadPrice.into());
     }
     Ok((price, expo))
+}
+
+/// A Raydium CLMM pool's (mint_0, mint_1, observation account).
+pub fn raydium_pool(pool: &AccountView) -> Result<(Address, Address, Address), ProgramError> {
+    if !pool.owned_by(&consts::RAYDIUM_CLMM) {
+        return Err(MutareError::BadPrice.into());
+    }
+    let d = pool.try_borrow()?;
+    if d.len() < 235 || d[..8] != consts::RAYDIUM_POOL_DISCRIMINATOR {
+        return Err(MutareError::BadPrice.into());
+    }
+    let a = |o: usize| Address::new_from_array(d[o..o + 32].try_into().unwrap());
+    Ok((a(73), a(105), a(201)))
+}
+
+/// 1.0001^tick: the price at a CLMM tick (integer power, then 1 + x + x^2/2 for the fractional part: error < 1e-12).
+fn tick_price(tick: f64) -> f64 {
+    let n = tick as i32;
+    let x = (tick - n as f64) * 0.000_099_995_000_333_308_34; // ln(1.0001)
+    1.0001f64.powi(n) * (1.0 + x + x * x / 2.0)
+}
+
+/// The average price of `asset` in its reference Raydium CLMM pool: raw units of the pool's quote (USDC or WSOL)
+/// per raw unit of `asset`, over the TWAP_SECS that end at the pool's newest history record; and that quote mint.
+/// Only records written by earlier transactions count (a swap records the tick that held BEFORE it, and at most one
+/// record per 15 s), so a price pushed inside this transaction changes nothing; holding a false price costs the
+/// pusher the whole window against arbitrage. Refused: a newest record older than MAX_TWAP_AGE_SECS (stale pool) or
+/// a history that does not reach back the whole window.
+pub fn raydium_twap(pool: &AccountView, observation: &AccountView, asset: &Address) -> Result<(f64, Address), ProgramError> {
+    let (m0, m1, obs_key) = raydium_pool(pool)?;
+    let (inverse, quote) = if m0 == *asset {
+        (false, m1)
+    } else if m1 == *asset {
+        (true, m0)
+    } else {
+        return Err(MutareError::BadPrice.into());
+    };
+    if (quote != consts::USDC && quote != consts::WSOL) || observation.address() != &obs_key || !observation.owned_by(&consts::RAYDIUM_CLMM) {
+        return Err(MutareError::BadPrice.into());
+    }
+    const N: usize = 100;
+    const LEN: usize = 44; // block_timestamp u32, tick_cumulative i64, padding [u64; 4]
+    let d = observation.try_borrow()?;
+    if d.len() < 51 + N * LEN || d[..8] != consts::RAYDIUM_OBSERVATION_DISCRIMINATOR || d[19..51] != *pool.address().as_array() {
+        return Err(MutareError::BadPrice.into());
+    }
+    let at = |i: usize| {
+        let o = 51 + LEN * i;
+        (u32::from_le_bytes(d[o..o + 4].try_into().unwrap()), i64::from_le_bytes(d[o + 4..o + 12].try_into().unwrap()))
+    };
+    let newest = u16::from_le_bytes([d[17], d[18]]) as usize;
+    if newest >= N {
+        return Err(MutareError::BadPrice.into());
+    }
+    let (t_new, c_new) = at(newest);
+    if t_new == 0 || now()? - t_new as i64 > consts::MAX_TWAP_AGE_SECS {
+        return Err(MutareError::BadPrice.into());
+    }
+    let start = t_new.checked_sub(consts::TWAP_SECS).ok_or(MutareError::BadPrice)?;
+    // The last record at or before the window's start, and the record after it (the tick between them is constant).
+    let (mut old, mut next): (Option<(u32, i64)>, Option<(u32, i64)>) = (None, None);
+    for i in 0..N {
+        let (t, c) = at(i);
+        if t != 0 && t <= start && old.map_or(true, |(ot, _)| t > ot) {
+            old = Some((t, c));
+        }
+    }
+    let (t_old, c_old) = old.ok_or(MutareError::BadPrice)?;
+    for i in 0..N {
+        let (t, c) = at(i);
+        if t > t_old && next.map_or(true, |(nt, _)| t < nt) {
+            next = Some((t, c));
+        }
+    }
+    let (t_next, c_next) = next.ok_or(MutareError::BadPrice)?;
+    let held = c_next.wrapping_sub(c_old) as f64 / (t_next - t_old) as f64;
+    let avg = (c_new.wrapping_sub(c_old) as f64 - held * (start - t_old) as f64) / consts::TWAP_SECS as f64;
+    Ok((tick_price(if inverse { -avg } else { avg }), quote))
+}
+
+/// USD per raw unit of a pair asset, from its price source. Pyth: `price_account` is the asset's PriceUpdateV2
+/// (a tokenized stock's share multiplier applies: Pyth prices a share). Raydium: `price_account` is its reference
+/// pool, followed in `extra` by the pool's observation account and the Pyth price of the pool's quote (USDC/USD or
+/// SOL/USD); the pool trades the token itself, so no multiplier. Returns the value and how many `extra` it used.
+pub fn usd_per_raw(asset: &Asset, mint: &AccountView, price_account: &AccountView, extra: &[AccountView]) -> Result<(f64, usize), ProgramError> {
+    let source = asset.feed.ok_or(MutareError::InvalidPoolAsset)?;
+    match asset.kind {
+        state::PRICE_PYTH => {
+            let (price, expo) = pyth_price(price_account, &source)?;
+            Ok((price as f64 * 10f64.powi(expo - mint_decimals(mint)? as i32) * ui_multiplier(mint)?, 0))
+        }
+        state::PRICE_RAYDIUM => {
+            if price_account.address().as_array() != &source {
+                return Err(MutareError::BadPrice.into());
+            }
+            let [observation, quote_price, ..] = extra else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            let (in_quote, quote) = raydium_twap(price_account, observation, &asset.mint)?;
+            let (feed, decimals) = if quote == consts::USDC { (consts::USDC_USD_FEED, 6) } else { (consts::SOL_USD_FEED, 9) };
+            let (price, expo) = pyth_price(quote_price, &feed)?;
+            Ok((in_quote * price as f64 * 10f64.powi(expo - decimals), 2))
+        }
+        _ => Err(MutareError::InvalidPoolAsset.into()),
+    }
 }
 
 /// Only the launchpad's crank may run the steps of a pool move.

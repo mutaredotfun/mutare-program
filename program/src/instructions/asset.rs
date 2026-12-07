@@ -4,10 +4,16 @@
 //!   Accounts: 0 admin [signer, writable], 1 asset [writable], 2 asset mint, 3 its token program, 4 system program.
 //!   Data:     asset_bump u8, feed [32] (Pyth feed id; all zero = none: launch only, no pool moves),
 //!             symbol (u8 len + up to 10 bytes).
-//! `set_asset` (admin): enables / disables an asset and sets its feed. A disabled asset takes no new launches and no
-//!   pool moves; coins already paired with it keep trading.
-//!   Accounts: 0 admin [signer], 1 asset [writable].
-//!   Data:     enabled u8, feed [32].
+//! `set_asset` (admin): enables / disables an asset and sets its price source. A disabled asset takes no new
+//!   launches and no pool moves; coins already paired with it keep trading.
+//!   Accounts: 0 admin [signer], 1 asset [writable], 2 (kind 1 only) the reference Raydium CLMM pool.
+//!   Data:     enabled u8, feed [32], kind u8 (optional, default 0): 0 = Pyth (feed = its feed id; zero = none),
+//!             1 = Raydium (feed = the reference pool's address: a Raydium CLMM pool of this asset against USDC or
+//!             SOL, priced by its own average - `util::raydium_twap`).
+//! `remove_asset` (admin): closes a DISABLED asset record, its rent to the admin. Only for an asset no coin is paired
+//!   with (the admin checks; a coin paired with a removed asset keeps trading but can't vote a pool move).
+//!   Accounts: 0 admin [signer, writable], 1 asset [writable].
+//!   Data:     none.
 //! `set_asset_price` (crank): the reference prices launches start from, from the market.
 //!   Accounts: 0 crank [signer], 1.. asset records [writable].
 //!   Data:     one u128 per asset: lamports per 10^decimals raw units of the asset, times 1e6.
@@ -61,24 +67,50 @@ pub fn add(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
 
 pub fn set(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::log("Instruction: SetAsset");
-    let [admin, asset, ..] = accounts else {
+    let [admin, asset, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let mut off = 0;
     let enabled = util::take_u8(data, &mut off)?;
     let feed = *util::take::<32>(data, &mut off)?;
+    let kind = if off < data.len() { util::take_u8(data, &mut off)? } else { state::PRICE_PYTH };
     util::done(data, off)?;
     check_admin(admin)?;
-    if enabled > 1 {
+    if enabled > 1 || kind > state::PRICE_RAYDIUM {
         return Err(MutareError::InvalidInstructionData.into());
     }
     util::check_owned(asset, state::ASSET_DISC, state::ASSET_LEN)?;
     let mint = Address::new_from_array(state::read_32(&asset.try_borrow()?, state::asset::MINT));
     util::asset_of(asset, &mint)?;
+    if kind == state::PRICE_RAYDIUM {
+        // The reference pool: a Raydium CLMM pool of this asset against USDC or SOL.
+        let pool = rest.first().ok_or(ProgramError::NotEnoughAccountKeys)?;
+        let (m0, m1, _) = util::raydium_pool(pool)?;
+        let other = if m0 == mint { m1 } else if m1 == mint { m0 } else { return Err(MutareError::BadPrice.into()) };
+        if pool.address().as_array() != &feed || (other != consts::USDC && other != consts::WSOL) {
+            return Err(MutareError::BadPrice.into());
+        }
+    }
     let mut d = asset.try_borrow_mut()?;
     d[state::asset::ENABLED] = enabled;
     d[state::asset::FEED].copy_from_slice(&feed);
+    d[state::asset::PRICE_KIND] = kind;
     Ok(())
+}
+
+pub fn remove(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    util::log("Instruction: RemoveAsset");
+    let [admin, asset, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    util::done(data, 0)?;
+    check_admin(admin)?;
+    util::check_owned(asset, state::ASSET_DISC, state::ASSET_LEN)?;
+    let mint = Address::new_from_array(state::read_32(&asset.try_borrow()?, state::asset::MINT));
+    if util::asset_of(asset, &mint)?.enabled {
+        return Err(MutareError::InvalidPoolAsset.into());
+    }
+    util::close_to(asset, admin)
 }
 
 pub fn set_price(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {

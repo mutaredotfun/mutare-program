@@ -15,8 +15,9 @@
 //! 4. `refund` (close vote) - a vote record of a proposal that did not win returns its rent to the voter.
 //! 5. `collect_fees` - the pool position's trading fees (SOL) come to the coin; PLATFORM_FEE_BPS goes to the
 //!    treasury. `claim_reward` - the SOL waiting when a rename passes is shared among that proposal's voters, in
-//!    proportion to what they burned.
-//! 6. Pool moves: a proposal can instead name a new pair asset (one with a Pyth feed in the on-chain asset list). When it passes (REPOOL_PASS_BPS),
+//!    proportion to their counted votes.
+//! 6. Pool moves: a proposal can instead name a new pair asset (one with a price source in the on-chain asset list:
+//!    a Pyth feed, or for a tokenized stock the average price of its reference Raydium pool). When it passes (REPOOL_PASS_BPS),
 //!    the crank moves the coin's liquidity: `repool_withdraw` (out of the old pool into the coin's agent),
 //!    `repool_swap` (old asset for new, at the crank's market quote), `repool_create` (a new DAMM v2 pool owned by the
 //!    coin, refused unless it took nearly all of both sides).
@@ -65,6 +66,7 @@ pub mod tag {
     pub const SET_ASSET_PRICE: u8 = 19;
     pub const REPOOL_CANCEL: u8 = 20;
     // 21 was unvote (2026-12-07's locked votes, retired the same day: votes are wallet balances).
+    pub const REMOVE_ASSET: u8 = 22;
 }
 
 #[cfg(all(feature = "bpf-entrypoint", not(feature = "no-entrypoint")))]
@@ -97,6 +99,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], i
         tag::SET_ASSET => instructions::asset::set(accounts, data),
         tag::SET_ASSET_PRICE => instructions::asset::set_price(accounts, data),
         tag::REPOOL_CANCEL => instructions::repool_cancel::process(accounts, data),
+        tag::REMOVE_ASSET => instructions::asset::remove(accounts, data),
         tag::RECOUNT => instructions::recount::process(accounts, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
