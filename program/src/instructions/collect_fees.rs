@@ -36,7 +36,11 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     };
     util::done(data, 0)?;
     let (mint_addr, bump) = util::coin_of(coin)?;
-    util::no_move(coin)?;
+    // Allowed while a passed move waits (the crank collects in the move's transaction, right before the withdraw:
+    // the old position's fees are not left behind); refused once the liquidity has left the pool.
+    if coin.try_borrow()?[state::coin::MOVE_STAGE] > state::MOVE_PASSED {
+        return Err(MutareError::MoveInProgress.into());
+    }
     let (quote, _) = util::quote_of(coin)?;
     util::expect(mint, &mint_addr)?;
     util::expect(quote_mint, &quote)?;

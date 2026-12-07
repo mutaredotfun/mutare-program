@@ -1,11 +1,10 @@
-//! `settle` (permissionless, once the round and its CHECK_SECS check window have ended). It is given every proposal of
-//! the round and takes the one with the most counted votes (the earlier one keeps a tie). A vote counts only as
-//! `recount` checked it against its wallet IN THIS SAME SLOT, and every vote must have been checked in this slot (the
-//! crank lands the last recount and the settle together): one bag can't be in two voting wallets at two checks of one
-//! slot. Only a round too big for one slot, SETTLE_GRACE_SECS after its check window, settles on the votes checked in
-//! this slot alone (the rest count 0). That proposal passes when
-//! its votes reach PASS_BPS (a new name) or REPOOL_PASS_BPS (a pool move) of the coin's supply. Nothing is burned and
-//! nothing is moved out of anyone's wallet. When it passes, the fees waiting in the coin's fee account (minus what
+//! `settle` (permissionless, once the round has ended). It is given every proposal of the round and takes the one with
+//! the most votes (the earlier one keeps a tie). A vote is tokens locked in the proposal's vault, so the count is the
+//! proposal's TOTAL: a token can't count twice and nothing has to be re-checked. (A proposal made before votes were
+//! locked counts 0.) That proposal passes when
+//! its votes reach PASS_BPS (a new name), FEES_PASS_BPS (fee direction) or REPOOL_PASS_BPS (a pool move) of the coin's
+//! supply. Nothing is burned:
+//! the locked tokens go back with `refund` / `claim_reward`. When it passes, the fees waiting in the coin's fee account (minus what
 //! earlier winners still have to claim) become its voters' reward, and:
 //!   - a new name: the program signs the Metaplex rename and the coin cools down for COOLDOWN_SECS;
 //!   - a pool move: the coin enters the move (stage PASSED) - the crank then withdraws, swaps and opens the new pool -
@@ -43,8 +42,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::expect(fee_account, &util::ata_with(coin.address(), &quote, &util::token_program_id(quote_2022)))?;
 
     let now = util::now()?;
-    let slot = util::slot()?;
-    let (round, count, end) = {
+    let (round, count) = {
         let c = coin.try_borrow()?;
         if c[state::coin::ROUND_OPEN] != 1 {
             return Err(MutareError::NoRound.into());
@@ -53,12 +51,8 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         if now < end {
             return Err(MutareError::RoundRunning.into());
         }
-        if now < end + consts::CHECK_SECS {
-            return Err(MutareError::Checking.into());
-        }
-        (state::read_u64(&c, state::coin::ROUND), state::read_u32(&c, state::coin::PROPOSAL_COUNT) as usize, end)
+        (state::read_u64(&c, state::coin::ROUND), state::read_u32(&c, state::coin::PROPOSAL_COUNT) as usize)
     };
-    let late = now >= end + consts::CHECK_SECS + consts::SETTLE_GRACE_SECS;
     if proposals.len() < count {
         return Err(MutareError::MissingProposals.into());
     }
@@ -70,18 +64,8 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         if pr != round || idx as usize != i {
             return Err(MutareError::MissingProposals.into());
         }
-        util::check_current(p)?;
-        // What counts: the votes re-checked in this slot (all of them, unless the round is past its grace).
-        let t = {
-            let d = p.try_borrow()?;
-            let open = state::read_u32(&d, state::proposal::OPEN_VOTES);
-            let this_slot = state::read_u64(&d, state::proposal::CHECK_SLOT) == slot;
-            let checked = if this_slot { state::read_u32(&d, state::proposal::CHECKED) } else { 0 };
-            if open > 0 && checked < open && !late {
-                return Err(MutareError::NotRechecked.into());
-            }
-            if this_slot { state::read_u64(&d, state::proposal::CHECK_TOTAL) } else { 0 }
-        };
+        // Locked tokens (an older proposal, whose votes were wallet balances, counts 0).
+        let t = if util::is_escrow(p) { state::read_u64(&p.try_borrow()?, state::proposal::TOTAL) } else { 0 };
         if i == 0 || t > total {
             (lead, total) = (i, t);
         }

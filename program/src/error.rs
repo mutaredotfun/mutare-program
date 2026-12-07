@@ -30,7 +30,7 @@ pub enum MutareError {
     NoRound = 6011,
     #[error("this round already holds the most proposals allowed")]
     TooManyProposals = 6012,
-    #[error("only a wallet holding at least 0.1% of the supply (1,000,000 tokens) can propose")]
+    #[error("proposing locks 0.1% of the supply (1,000,000 tokens): this wallet holds less")]
     NotHolder = 6013,
     #[error("the proposal is not open for votes")]
     ProposalClosed = 6014,

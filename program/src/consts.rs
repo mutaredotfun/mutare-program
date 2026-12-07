@@ -24,10 +24,10 @@ pub const LAUNCH_FEE_PERIODS: u16 = 1;
 pub const LAUNCH_FEE_PERIOD_SLOTS: u64 = 1;
 pub const LAUNCH_FEE_REDUCTION: u64 = 980_000_000; // 99% - 98% = the 1% floor
 
-/// A rename passes when the votes for the leading proposal (each voter's wallet balance) add up to this share of the supply.
+/// A rename passes when the votes for the leading proposal (tokens locked by its voters) add up to this share of the supply.
 pub const PASS_BPS: u64 = 500;
-/// A proposer must hold at least this many tokens: 1,000,000 whole tokens, 0.1% of the supply - no fee, but a real
-/// stake (one bag passed between wallets to fill a round's slots now costs 0.1% of the coin, not 0.001%).
+/// A proposer locks this many tokens in the proposal's vault until the round is settled: 1,000,000 whole tokens, 0.1%
+/// of the supply. No fee, but a real stake: filling a round's 16 slots locks 1.6% of the supply for the round.
 pub const MIN_PROPOSER_TOKENS: u64 = 1_000_000 * 1_000_000;
 /// Most proposals one round can hold (each has its own vault, so this bounds a round's rent and settle work).
 pub const MAX_PROPOSALS: u32 = 16;
@@ -51,14 +51,10 @@ pub const REPOOL_FEE_NUMERATOR: u64 = 10_000_000;
 /// Lamports the crank lends the coin's agent to pay the new pool's rent.
 pub const REPOOL_RENT_LAMPORTS: u64 = 100_000_000;
 
-/// Round timing. Devnet: short, so a whole rename can be tested in minutes. Mainnet: an hour to vote, five minutes of
-/// recounts, then 6 h of rest after a change (24 h after a pool move).
-/// After a round ends, votes are re-checked against the wallets for CHECK_SECS (`recount` can only LOWER a vote to
-/// what the wallet still holds): tokens sold or moved to another wallet after voting stop counting.
+/// Round timing. Devnet: short, so a whole rename can be tested in minutes. Mainnet: an hour to vote,
+/// then 6 h of rest after a change (24 h after a pool move).
 #[cfg(feature = "devnet")]
 pub const ROUND_SECS: i64 = 90;
-#[cfg(feature = "devnet")]
-pub const CHECK_SECS: i64 = 30;
 #[cfg(feature = "devnet")]
 pub const COOLDOWN_SECS: i64 = 60;
 #[cfg(feature = "devnet")]
@@ -66,16 +62,9 @@ pub const REPOOL_COOLDOWN_SECS: i64 = 120;
 #[cfg(feature = "mainnet")]
 pub const ROUND_SECS: i64 = 3_600;
 #[cfg(feature = "mainnet")]
-pub const CHECK_SECS: i64 = 300;
-#[cfg(feature = "mainnet")]
 pub const COOLDOWN_SECS: i64 = 21_600;
 #[cfg(feature = "mainnet")]
 pub const REPOOL_COOLDOWN_SECS: i64 = 86_400;
-/// `settle` counts only votes re-checked against their wallets in its own slot, and wants every vote of every
-/// proposal re-checked in that slot (the crank sends the last recount and the settle together, as one Jito bundle on
-/// mainnet: a bag can't be in two voting wallets at two checks of the same slot). A round too big for one slot can
-/// still be settled this long after its check window, on the votes re-checked in the settle's slot only (unchecked
-/// votes count 0 - a vote is never counted without its check, so a coin can't stay stuck behind a huge round).
 /// A passed pool move's steps are the crank's; this long after the vote passed, anyone may run them (every step is
 /// checked on chain: the swap against Pyth, the new pool's price against what was withdrawn), and after
 /// MOVE_CANCEL_SECS anyone may cancel a move that can't finish (`repool_cancel`): no coin waits on the crank forever.
@@ -87,10 +76,6 @@ pub const MOVE_OPEN_SECS: i64 = 3_600;
 pub const MOVE_CANCEL_SECS: i64 = 120;
 #[cfg(feature = "mainnet")]
 pub const MOVE_CANCEL_SECS: i64 = 6 * 3_600;
-#[cfg(feature = "devnet")]
-pub const SETTLE_GRACE_SECS: i64 = 60;
-#[cfg(feature = "mainnet")]
-pub const SETTLE_GRACE_SECS: i64 = 1_800;
 
 #[cfg(feature = "devnet")]
 pub const TREASURY: Address = Address::from_str_const("8n4oNzKu9tLK5znUNyZMiCsTwMo269ijCrRpKaVDvbpH");
@@ -141,6 +126,8 @@ pub const MAX_PRICE_AGE_SECS: i64 = 3_600;
 pub const MAX_PRICE_AGE_SECS: i64 = 60;
 /// The crank must pay at least (100% - this) of the oracle value of what it takes in a pool move's swap.
 pub const MAX_SWAP_SHORTFALL_BPS: u64 = 200;
+/// The same, for anyone other than the crank running a move after MOVE_OPEN_SECS (no profit from an open move).
+pub const OPEN_SWAP_SHORTFALL_BPS: u64 = 25;
 /// A price whose confidence interval is wider than this share of the price is refused.
 pub const MAX_PRICE_CONF_BPS: u64 = 200;
 pub const TOKEN_2022_PROGRAM: Address = Address::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
@@ -197,7 +184,11 @@ pub mod damm_pool {
     pub const SQRT_MIN_PRICE: core::ops::Range<usize> = 424..440;
     pub const SQRT_MAX_PRICE: core::ops::Range<usize> = 440..456;
     pub const SQRT_PRICE: core::ops::Range<usize> = 456..472;
+    /// DynamicFeeStruct.initialized (pool_fees: base fee 8..48, 3 fee percents + padding, then the dynamic fee).
+    pub const DYNAMIC_FEE_INITIALIZED: usize = 56;
+    pub const ACTIVATION_POINT: core::ops::Range<usize> = 472..480;
     pub const ACTIVATION_TYPE: usize = 480;
+    pub const POOL_STATUS: usize = 481;
     pub const COLLECT_FEE_MODE: usize = 484;
 }
 /// DAMM v2 Position account: discriminator, pool @8, nft_mint @40, then (u128 each) unlocked_liquidity @152,

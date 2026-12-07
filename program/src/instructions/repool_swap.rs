@@ -55,16 +55,26 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     // Fair price: what the crank pays must be worth at least (100% - shortfall) of what it takes, by Pyth.
     let old_a = util::asset_of(old_asset, &quote)?;
     let new_a = util::asset_of(new_asset, &target)?;
+    // The admin can still stop a passed move by disabling its target asset.
+    if !new_a.enabled {
+        return Err(MutareError::InvalidPoolAsset.into());
+    }
     let (old_price, old_expo) = util::pyth_price(old_feed, &old_a.feed.ok_or(MutareError::InvalidPoolAsset)?)?;
     let (new_price, new_expo) = util::pyth_price(new_feed, &new_a.feed.ok_or(MutareError::InvalidPoolAsset)?)?;
     let value = |amount: u64, price: i64, expo: i32, decimals: u8, shares: f64| {
         amount as f64 * shares * price as f64 * 10f64.powi(expo - decimals as i32)
     };
     let taken = value(held, old_price, old_expo, util::mint_decimals(old_mint)?, util::ui_multiplier(old_mint)?);
-    let paid = value(amount, new_price, new_expo, util::mint_decimals(new_mint)?, util::ui_multiplier(new_mint)?);
-    if paid * 10_000.0 < taken * (10_000 - consts::MAX_SWAP_SHORTFALL_BPS) as f64 {
-        return Err(MutareError::UnfairSwap.into());
-    }
+    // Anyone may run the move after MOVE_OPEN_SECS: a caller other than the crank must pay nearly the full value.
+    let shortfall = if crank.address() == &consts::CRANK { consts::MAX_SWAP_SHORTFALL_BPS } else { consts::OPEN_SWAP_SHORTFALL_BPS };
+    let fair = |received: u64| -> Result<(), ProgramError> {
+        let paid = value(received, new_price, new_expo, util::mint_decimals(new_mint)?, util::ui_multiplier(new_mint)?);
+        if paid * 10_000.0 < taken * (10_000 - shortfall) as f64 {
+            return Err(MutareError::UnfairSwap.into());
+        }
+        Ok(())
+    };
+    fair(amount)?;
     if held > 0 {
         let a = AgentSigner::new(&mint, agent_bump);
         let seeds = a.seeds();
@@ -72,7 +82,10 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         cpi::transfer_checked(old_program, agent_old, old_mint, crank_old, agent, held, decimals, &[Signer::from(&seeds)])?;
     }
     let decimals = util::mint_decimals(new_mint)?;
+    let before = util::token_account(agent_new)?.2;
     cpi::transfer_checked(new_program, crank_new, new_mint, agent_new, crank, amount, decimals, &[])?;
+    // What the agent actually received (a Token-2022 transfer fee comes out of `amount`).
+    fair(util::token_account(agent_new)?.2.saturating_sub(before))?;
     coin.try_borrow_mut()?[state::coin::MOVE_STAGE] = state::MOVE_SWAPPED;
     Ok(())
 }

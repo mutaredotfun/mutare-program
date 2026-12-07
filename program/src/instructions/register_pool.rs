@@ -74,6 +74,10 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
             || state::read_u64(&p, damm_pool::FEE_REDUCTION) != consts::LAUNCH_FEE_REDUCTION
             || p[damm_pool::ACTIVATION_TYPE] != 0
             || p[damm_pool::COLLECT_FEE_MODE] != 1
+            // no dynamic fee on top, trading open now (not a later activation slot), pool enabled
+            || p[damm_pool::DYNAMIC_FEE_INITIALIZED] != 0
+            || state::read_u64(&p, damm_pool::ACTIVATION_POINT) > util::slot()?
+            || p[damm_pool::POOL_STATUS] != 0
         {
             return Err(MutareError::BadLaunchTerms.into());
         }

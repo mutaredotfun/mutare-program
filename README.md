@@ -1,7 +1,7 @@
 # Mutare program
 
-The on-chain programs behind [mutare.fun](https://mutare.fun): a Solana launchpad where a coin's holders vote with
-their balance to change three things about it: its **name** (metadata), where its **fees go**, and which asset its
+The on-chain programs behind [mutare.fun](https://mutare.fun): a Solana launchpad where a coin's holders lock tokens
+to vote on three things about it: its **name** (metadata), where its **fees go**, and which asset its
 **pool** is paired with. Pools are on **Meteora DAMM v2**.
 
 | | |
@@ -20,16 +20,17 @@ their balance to change three things about it: its **name** (metadata), where it
   floor applies from the next block. The dev may buy up to 5% tax-free in the launch transaction.
 - **The coin PDA** (`["coin", mint]`) is the Metaplex update authority and the owner of the pool's liquidity
   position. No person can rename a coin or touch its liquidity.
-- **Proposals and votes.** A holder with at least 10,000 tokens proposes a new name, a fee direction or a pool move.
-  Votes are the voter's token balance; nothing leaves the wallet. After a round, votes are recounted against the
-  wallets and can only go down (tokens sold or moved after voting stop counting). A proposal passes at
-  **5%** of supply (rename, fee direction) or **10%** (pool move).
-- **Rounds.** One hour to vote, five minutes of recounts, then 6 hours of rest after a rename or fee change and 24
-  hours after a pool move.
+- **Proposals and votes.** A holder proposes a new name, a fee direction or a pool move by locking 1,000,000 tokens
+  (0.1% of supply) in the proposal's vault (`["vault", proposal]`, owned by the coin PDA) until the round is settled.
+  A vote locks tokens in that vault too, so a token counts once; `unvote` takes them back while the round runs.
+  After the round `refund` / `claim_reward` return them (with the reward for a winner) and `close_proposal` returns
+  the stake. A proposal passes at **5%** of supply (rename, fee direction) or **10%** (pool move).
+- **Rounds.** One hour to vote, settled right after, then 6 hours of rest after a rename or fee change and 24 hours
+  after a pool move.
 - **Fees.** Of the pool's fees: 20% to the platform treasury, 60% to the coin's chosen direction (the dev, buyback
   and burn, or all holders), 20% to the voters of the coin's next passed change.
 - **Pool moves.** The crank withdraws the liquidity, swaps it into the new asset at a fresh Pyth price (bounded:
-  at most 2% short of the oracle value, prices at most 60 s old), and opens the new pool; any unused remainder above
+  at most 2% short of the oracle value, 0.25% for anyone else running a move left for an hour; prices at most 60 s old), and opens the new pool; any unused remainder above
   1% refuses the move.
 - **Pair assets.** An on-chain list (`["asset", mint]`), managed by the admin; reference prices refreshed by the
   crank. Pool moves only between assets with a Pyth feed. Tokenized stocks' share multiplier (Token-2022 scaled UI
@@ -39,20 +40,21 @@ their balance to change three things about it: its **name** (metadata), where it
 |---|---|---|
 | 0 | `launch` | anyone |
 | 1 | `register_pool` | anyone, in the launch transaction |
-| 2 | `propose` | a holder with 10,000+ tokens |
+| 2 | `propose` | a holder locking 1,000,000 tokens |
 | 3 | `vote` | holders |
 | 4 | `settle` | anyone, after the round |
-| 5 | `refund` | anyone (closes a losing vote, rent to the voter) |
-| 6 | `claim_reward` | voters |
+| 5 | `refund` | anyone (a losing vote: tokens and rent back to the voter) |
+| 6 | `claim_reward` | anyone (a winning vote: reward, tokens and rent back to the voter) |
 | 7 | `collect_fees` | anyone |
 | 8-10 | `repool_withdraw` / `repool_swap` / `repool_create` | crank |
-| 12 | `close_proposal` | anyone |
-| 13 | `recount` | anyone |
+| 12 | `close_proposal` | anyone (stake and rent back to the proposer) |
 | 14 | `airdrop` | crank |
 | 15 | `buyback` | crank |
 | 16 | `migrate` | anyone (grows older coin accounts) |
 | 17-18 | `add_asset` / `set_asset` | admin |
 | 19 | `set_asset_price` | crank |
+| 20 | `repool_cancel` | crank, or anyone after 6 h |
+| 21 | `unvote` | voters, while the round runs |
 
 Meteora DAMM v2, Metaplex, Pyth and SPL instructions are encoded by hand from their published layouts; no
 third-party program code is vendored.

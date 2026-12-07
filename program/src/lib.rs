@@ -6,13 +6,12 @@
 //! binds it to the coin. From then on the program is the only thing that can rename the coin:
 //!
 //! 1. `propose` - any holder opens a proposal (new name, ticker, metadata URI, content hash). The first proposal
-//!    opens a round; every proposal in the round gets its own vote vault.
-//! 2. `vote` - a holder backs one proposal per round with their wallet's balance. Nothing leaves the wallet.
-//!    `recount` (anyone, any time until settle) lowers a vote to what the wallet still holds; after the round ends
-//!    there is a CHECK_SECS window for it, so tokens sold or moved to a second wallet stop counting.
-//! 3. `settle` - anyone, after the check window. The proposal with the most counted votes passes if they reach
+//!    opens a round; every proposal in the round gets its own vault, and the proposer locks MIN_PROPOSER_TOKENS in it.
+//! 2. `vote` - a holder backs one proposal per round by locking tokens in its vault (`unvote` takes them back while
+//!    the round runs). A locked token counts once: moving it to another wallet is impossible until the round ends.
+//! 3. `settle` - anyone, once the round ended. The proposal with the most locked votes passes if they reach
 //!    PASS_BPS of the supply: the program signs the Metaplex rename and the coin cools down. Nothing is burned.
-//! 4. `refund` (close vote) - a vote record of a proposal that did not win returns its rent to the voter.
+//! 4. `refund` (close vote) - a vote of a proposal that did not win gets its tokens and its rent back.
 //! 5. `collect_fees` - the pool position's trading fees (SOL) come to the coin; PLATFORM_FEE_BPS goes to the
 //!    treasury. `claim_reward` - the SOL waiting when a rename passes is shared among that proposal's voters, in
 //!    proportion to what they burned.
@@ -56,7 +55,7 @@ pub mod tag {
     pub const REPOOL_CREATE: u8 = 10;
     // 11 was claim_dev_tokens (the dev escrow, removed).
     pub const CLOSE_PROPOSAL: u8 = 12;
-    pub const RECOUNT: u8 = 13;
+    // 13 was recount (votes read from wallets; votes now lock their tokens).
     pub const AIRDROP: u8 = 14;
     pub const BUYBACK: u8 = 15;
     pub const MIGRATE: u8 = 16;
@@ -64,6 +63,7 @@ pub mod tag {
     pub const SET_ASSET: u8 = 18;
     pub const SET_ASSET_PRICE: u8 = 19;
     pub const REPOOL_CANCEL: u8 = 20;
+    pub const UNVOTE: u8 = 21;
 }
 
 #[cfg(all(feature = "bpf-entrypoint", not(feature = "no-entrypoint")))]
@@ -89,7 +89,6 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], i
         tag::REPOOL_SWAP => instructions::repool_swap::process(accounts, data),
         tag::REPOOL_CREATE => instructions::repool_create::process(accounts, data),
         tag::CLOSE_PROPOSAL => instructions::close_proposal::process(accounts, data),
-        tag::RECOUNT => instructions::recount::process(accounts, data),
         tag::AIRDROP => instructions::airdrop::process(accounts, data),
         tag::BUYBACK => instructions::buyback::process(accounts, data),
         tag::MIGRATE => instructions::migrate::process(accounts, data),
@@ -97,6 +96,7 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], i
         tag::SET_ASSET => instructions::asset::set(accounts, data),
         tag::SET_ASSET_PRICE => instructions::asset::set_price(accounts, data),
         tag::REPOOL_CANCEL => instructions::repool_cancel::process(accounts, data),
+        tag::UNVOTE => instructions::vote::unvote(accounts, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

@@ -36,6 +36,17 @@ pub fn transfer_checked(program: &AccountView, from: &AccountView, mint: &Accoun
     invoke_signed(&InstructionView { program_id: program.address(), accounts: &m, data: &d }, &[from, mint, to, auth], signer)
 }
 
+/// SPL Token `CloseAccount` (9): closes an empty token account, its rent to `to`, authority `auth`.
+pub fn close_account(token: &AccountView, account: &AccountView, to: &AccountView, auth: &AccountView, signer: &[Signer]) -> ProgramResult {
+    let d = [9u8];
+    let m = [
+        InstructionAccount::writable(account.address()),
+        InstructionAccount::writable(to.address()),
+        InstructionAccount::readonly_signer(auth.address()),
+    ];
+    invoke_signed(&InstructionView { program_id: token.address(), accounts: &m, data: &d }, &[account, to, auth], signer)
+}
+
 /// SPL Token `Burn` (8) of `amount` from `account`, authority `auth`.
 pub fn token_burn(token: &AccountView, account: &AccountView, mint: &AccountView, auth: &AccountView, amount: u64, signer: &[Signer]) -> ProgramResult {
     let mut d = [0u8; 9];

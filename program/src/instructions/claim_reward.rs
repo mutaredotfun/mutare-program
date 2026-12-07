@@ -5,7 +5,9 @@
 //!
 //! Accounts: 0 voter [writable], 1 coin [writable], 2 proposal [writable], 3 vote record [writable],
 //!           4 the coin's fee account for the reward asset [writable] (its ATA), 5 voter's token account of the reward
-//!           asset [writable], 6 reward asset mint, 7 its token program (SPL Token or Token-2022).
+//!           asset [writable], 6 reward asset mint, 7 its token program (SPL Token or Token-2022), then for a
+//!           proposal whose votes lock tokens (their tokens come back here too): 8 the proposal's vault [writable],
+//!           9 a token account of the coin owned by the voter [writable], 10 SPL Token program.
 //! Data:     none.
 
 use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
@@ -19,7 +21,7 @@ use crate::{
 
 pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     util::log("Instruction: ClaimReward");
-    let [voter, coin, proposal, vote, fee_account, voter_account, reward_mint, reward_program, ..] = accounts else {
+    let [voter, coin, proposal, vote, fee_account, voter_account, reward_mint, reward_program, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     util::done(data, 0)?;
@@ -58,6 +60,14 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         state::write_u32(&mut p, state::proposal::OPEN_VOTES, open);
         (share, if open == 0 { reward.saturating_sub(paid) } else { 0 })
     };
+    if util::is_escrow(proposal) {
+        let [vault, voter_token, token, ..] = rest else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        util::check_vault(proposal, vault)?;
+        util::check_token_owner(voter_token, &mint, voter.address())?;
+        util::vault_pay(token, vault, voter_token, coin, &mint, bump, amount)?;
+    }
     if share > 0 {
         let cs = CoinSigner::new(&mint, bump);
         let seeds = cs.seeds();

@@ -3,15 +3,18 @@
 //!
 //! Accounts: 0 proposer [signer, writable], 1 coin [writable], 2 proposal [writable]
 //!           (`["proposal", coin, round, index]` - round and index are the ones this call will use), 3 mint,
-//!           4 proposer's token account of the coin, 5 system program, 6 the proposer's ticket for this round [writable]
-//!           (`["ticket", coin, round, proposer]`: one proposal per wallet per round),
-//!           7 (pool move only) the target asset's record (`["asset", target]`), 8 (pool move only) the DAMM v2
+//!           4 proposer's token account of the coin [writable], 5 system program, 6 the proposer's ticket for this round
+//!           [writable] (`["ticket", coin, round, proposer]`: one proposal per wallet per round), 7 the proposal's vault
+//!           [writable] (`["vault", proposal]`, created here: the proposer's stake and every vote's tokens are locked in
+//!           it), 8 SPL Token program,
+//!           9 (pool move only) the target asset's record (`["asset", target]`), 10 (pool move only) the DAMM v2
 //!           customizable pool address of the pair (`["cpool", max(mint, target), min(mint, target)]`): it must not exist.
 //!           A pool move only ever opens a concentrated pool in the coin's shape (its pair's one customizable pool): a
 //!           pair the coin had before, or whose pool someone created, can't be moved to (a full-range pool would cut
 //!           what holders can sell out for).
-//!           No fee: the proposer only pays the proposal's rent, returned by `close_proposal`.
-//! Data:     proposal_bump u8, kind u8, then
+//!           No fee: the proposer pays the proposal's and the vault's rent and locks MIN_PROPOSER_TOKENS in the vault;
+//!           `close_proposal` returns all of it once the round is settled (one bag can't open 16 proposals).
+//! Data:     proposal_bump u8, vault_bump u8, kind u8, then
 //!           kind 0 (new name): name, symbol, uri (u8 len + bytes each), content_hash [32]
 //!           kind 1 (pool move): target asset mint [32] (an enabled asset with a Pyth feed, not the current one; the
 //!           coin's current pair must have a feed too), content_hash [32]
@@ -22,11 +25,12 @@ use pinocchio::{cpi::{Seed, Signer}, error::ProgramError, AccountView, ProgramRe
 use crate::{consts, error::MutareError, state, util};
 
 pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [proposer, coin, proposal, mint, proposer_token, system, ticket, rest @ ..] = accounts else {
+    let [proposer, coin, proposal, mint, proposer_token, system, ticket, vault, token, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let mut off = 0;
     let proposal_bump = util::take_u8(data, &mut off)?;
+    let vault_bump = util::take_u8(data, &mut off)?;
     let kind = util::take_u8(data, &mut off)?;
     let (mut name, mut symbol, mut uri, mut target): (&[u8], &[u8], &[u8], [u8; 32]) = (&[], &[], &[], [0; 32]);
     match kind {
@@ -54,6 +58,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         util::pair_unused(rest.get(1).ok_or(ProgramError::NotEnoughAccountKeys)?, mint.address(), &target)?;
     }
     util::expect(system, &consts::SYSTEM_PROGRAM)?;
+    util::expect(token, &consts::TOKEN_PROGRAM)?;
     let (mint_addr, _) = util::coin_of(coin)?;
     util::expect(mint, &mint_addr)?;
     let (tmint, towner, tamount) = util::token_account(proposer_token)?;
@@ -120,9 +125,20 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let pseeds = [Seed::from(state::PROPOSAL_SEED), Seed::from(coin.address().as_ref()), Seed::from(&rb[..]), Seed::from(&ib[..]), Seed::from(&pb[..])];
     util::create_account(proposer, proposal, state::PROPOSAL_LEN, &crate::ID, &[Signer::from(&pseeds)])?;
 
+    // Its vault: a token account of the coin, owned by the coin PDA; the proposer's stake goes in now.
+    let vault_addr = util::derive_canonical(&[state::VAULT_SEED, proposal.address().as_ref()], vault_bump)?;
+    util::expect(vault, &vault_addr)?;
+    let vb = [vault_bump];
+    let vseeds = [Seed::from(state::VAULT_SEED), Seed::from(proposal.address().as_ref()), Seed::from(&vb[..])];
+    util::create_account(proposer, vault, 165, &consts::TOKEN_PROGRAM, &[Signer::from(&vseeds)])?;
+    crate::cpi::initialize_account(token, vault, mint, coin.address().as_array())?;
+    crate::cpi::token_transfer(token, proposer_token, vault, proposer, consts::MIN_PROPOSER_TOKENS, &[])?;
+
     let mut d = proposal.try_borrow_mut()?;
     d[0] = state::PROPOSAL_DISC;
     d[state::proposal::BUMP] = proposal_bump;
+    d[state::proposal::VAULT_BUMP] = vault_bump;
+    state::write_u64(&mut d, state::proposal::STAKE, consts::MIN_PROPOSER_TOKENS);
     d[state::proposal::STATUS] = state::STATUS_OPEN;
     state::write_u32(&mut d, state::proposal::INDEX, index);
     state::write_u64(&mut d, state::proposal::ROUND, round);

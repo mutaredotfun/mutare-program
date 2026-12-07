@@ -3,8 +3,9 @@
 //! Coin      (seeds `["coin", mint]`, owned by this program). Also the authority of everything the coin owns:
 //!           Metaplex update authority, pool creator (owner of the liquidity position), every vote vault.
 //! Proposal  (seeds `["proposal", coin, round_le_u64, index_le_u32]`, owned by this program).
-//! Vault     (seeds `["vault", proposal]`) - an SPL token account of the coin, authority = the coin PDA.
-//! Vote      (seeds `["vote", proposal, voter]`, owned by this program): one voter's tokens in one proposal.
+//! Vault     (seeds `["vault", proposal]`, proposals of PROPOSAL_LEN) - an SPL token account of the coin, authority =
+//!           the coin PDA: it holds the proposer's stake and every vote's tokens until they are returned.
+//! Vote      (seeds `["vote", coin, round, voter]`, owned by this program): one voter's tokens in one proposal.
 //! Asset     (seeds `["asset", asset_mint]`, owned by this program): one pair asset a coin may launch against or move
 //!           to. Added by the admin; its reference price kept fresh by the crank (used for launch start prices).
 //! Agent     (seeds `["agent", mint]`) - a plain system account (no data) used only during a pool move: it holds the
@@ -28,8 +29,12 @@ pub const COIN_LEN_V1: usize = 280;
 pub const COIN_LEN_V2: usize = 344;
 pub const ASSET_LEN: usize = 128;
 pub const TICKET_SEED: &[u8] = b"ticket";
-pub const PROPOSAL_LEN: usize = 488;
-/// Proposals made before the same-slot vote checks (464 bytes): still readable for refunds, claims and closing.
+pub const VAULT_SEED: &[u8] = b"vault";
+/// Proposals whose votes lock their tokens in the proposal's vault (and whose proposer stakes MIN_PROPOSER_TOKENS).
+pub const PROPOSAL_LEN: usize = 496;
+/// Older proposals (votes read from wallets, nothing locked): still readable for refunds, claims and closing; a round
+/// still open with them counts them as 0.
+pub const PROPOSAL_LEN_V2: usize = 488;
 pub const PROPOSAL_LEN_V1: usize = 464;
 pub const VOTE_LEN: usize = 120;
 
@@ -133,6 +138,8 @@ pub mod proposal {
     pub const CHECK_SLOT: Range<usize> = 464..472;
     pub const CHECKED: Range<usize> = 472..476;
     pub const CHECK_TOTAL: Range<usize> = 480..488;
+    /// PROPOSAL_LEN only: the proposer's tokens locked in the vault (MIN_PROPOSER_TOKENS), 0 once returned.
+    pub const STAKE: Range<usize> = 488..496;
 }
 pub const KIND_RENAME: u8 = 0;
 pub const KIND_REPOOL: u8 = 1;
@@ -157,7 +164,8 @@ pub mod vote {
     pub const CHECKED_SLOT: Range<usize> = 2..8;
     pub const PROPOSAL: Range<usize> = 8..40;
     pub const VOTER: Range<usize> = 40..72;
-    /// The voter's counted balance: set to the wallet's balance when it votes, only LOWERED after that by `recount`.
+    /// The voter's counted tokens. A proposal of PROPOSAL_LEN: the tokens locked in its vault. Older proposals: the
+    /// wallet balance read when it voted, only lowered after that by `recount`.
     pub const AMOUNT: Range<usize> = 72..80;
     pub const ROUND: Range<usize> = 80..88;
     /// The token account the balance is read from (the voter's own account of the coin).
