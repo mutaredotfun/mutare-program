@@ -32,9 +32,11 @@ balance to change three things about a coin: its **name** (metadata), where its 
   fee change and 24 hours after a pool move.
 - **Fees.** Of the pool's fees: 20% to the platform treasury, 60% to the coin's chosen direction (the dev, buyback
   and burn, or all holders), 20% to the voters of the coin's next passed change.
-- **Pool moves.** The crank withdraws the liquidity, swaps it into the new asset at a price the program reads on
-  chain, and opens the new pool; any unused remainder above 1% refuses the move. The swap is bounded: at most 2% short
-  of that value (0.25% for anyone else running a move left for an hour). Crypto is priced by Pyth (at most 60 s old).
+- **Pool moves.** One transaction: the crank withdraws the liquidity, takes the old asset and sells it (through
+  Jupiter, straight into the coin's account), and opens the new pool; any unused remainder above 1% refuses the move.
+  The swap records what the coin is owed at a price the program reads on chain, and the new pool is refused unless
+  the coin's account holds it: at most 2% short of that value (0.25% for anyone else running a move left for an
+  hour). The crank needs no capital and can't keep the difference. Crypto is priced by Pyth (at most 60 s old).
   A tokenized stock is priced by its reference Raydium CLMM pool against USDC or SOL: the pool's 20-minute average
   from its own on-chain price history (a swap records the price that held before it, so a price pushed inside a
   transaction never counts), times Pyth USDC/USD or SOL/USD; a pool not traded for 6 hours is refused.
@@ -91,7 +93,7 @@ solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 
 solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
   --library-name mutare_winternitz -- --features bpf-entrypoint,mainnet
 
-solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 1aa9b4f742735e59f10e8bde7089db2e93d8aba87fd820fdf0e4bf1a588c37d5
+solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 05aadc06ced03acc042c9e201dfb4e825cbd69723a7932f973df932b0312f5e1
 solana-verify get-program-hash MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H   # 57b47de2c9ff31a91fefe510d68f25b5f1ee67dfe7c73945bfafb3231c9222f1
 ```
 
