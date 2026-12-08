@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["program", "winternitz"]
+members = ["program", "winternitz", "falcon-vault"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,8 @@ pinocchio-system = "0.6"
 solana-address = { version = "2.7", features = ["curve25519"] }
 solana-program-error = "3.0"
 thiserror = "2.0"
+solana-sha256-hasher = "3"
+solana-falcon512 = "0.2.1"
 
 [profile.release]
 overflow-checks = true
