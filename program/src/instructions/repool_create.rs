@@ -122,6 +122,10 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if base_before == 0 || new_before == 0 {
         return Err(MutareError::BadNewPool.into());
     }
+    // The fair value of what `repool_swap` handed the crank must be here now (the crank sells it in between).
+    if new_before < state::read_u64(&coin.try_borrow()?, state::coin::MOVE_OWED) {
+        return Err(MutareError::UnfairSwap.into());
+    }
     let want = ((new_before as f64 / base_before as f64) / (1.0 - r)).sqrt() * 18_446_744_073_709_551_616.0;
     if ((sqrt_price as f64) - want).abs() * 10_000.0 > want * consts::REPOOL_PRICE_TOLERANCE_BPS as f64 {
         return Err(MutareError::BadNewPool.into());
@@ -257,6 +261,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     c[state::coin::MOVE_TO].copy_from_slice(&[0u8; 32]);
     c[state::coin::MOVE_STAGE] = state::MOVE_NONE;
     c[state::coin::MOVE_SHAPE].fill(0);
+    state::write_u64(&mut c, state::coin::MOVE_OWED, 0);
     let n = state::read_u32(&c, state::coin::POOL_MOVES) + 1;
     state::write_u32(&mut c, state::coin::POOL_MOVES, n);
     Ok(())

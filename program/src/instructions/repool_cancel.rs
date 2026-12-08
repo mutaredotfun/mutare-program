@@ -32,6 +32,7 @@ pub fn process(accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         let mut c = coin.try_borrow_mut()?;
         c[state::coin::MOVE_TO].fill(0);
         c[state::coin::MOVE_SHAPE].fill(0);
+        state::write_u64(&mut c, state::coin::MOVE_OWED, 0);
         c[state::coin::MOVE_STAGE] = state::MOVE_NONE;
         brand!("the passed pool move could not be carried out and was dropped; the token stays in its pool.")
     };

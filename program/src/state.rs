@@ -60,6 +60,10 @@ pub mod coin {
     pub const RENAME_COUNT: Range<usize> = 172..176;
     /// wSOL in the coin's fee account already promised to winning voters who have not claimed yet.
     pub const RESERVED: Range<usize> = 176..184;
+    /// u64, during a pool move: the least of the new asset the agent must hold when `repool_create` runs (set by
+    /// `repool_swap`, the fair value of what it handed the crank). Reuses v1's RESERVED bytes (moved to the books by
+    /// `migrate`, zero on every current coin).
+    pub const MOVE_OWED: Range<usize> = 176..184;
     pub const LAUNCHED_AT: Range<usize> = 184..192;
     pub const TOTAL_BURNED: Range<usize> = 192..200;
     /// The asset the coin's pool is paired against (token B of its DAMM v2 pool). wSOL at launch.

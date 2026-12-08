@@ -1032,15 +1032,19 @@ fn pool_move_swap_is_priced_by_pyth() {
             ],
         )
     };
-    // 2 SOL = $137.20. Paying $100 of stock is refused; the feeds must be the right assets'; $136 (within 2%) passes.
-    assert_eq!(c.process_instruction(&swap(100_000_000, sol_feed, stock_feed)).program_result, custom(E::UnfairSwap));
-    assert_eq!(c.process_instruction(&swap(137_200_000, stock_feed, sol_feed)).program_result, custom(E::BadPrice));
+    // 2 SOL = $137.20. The feeds must be the right assets'; a stale price is refused.
+    assert_eq!(c.process_instruction(&swap(0, stock_feed, sol_feed)).program_result, custom(E::BadPrice));
     let stale = Pubkey::new_unique();
     put_price(&c, stale, SOL_FEED, 6_860_000_000, -8, now - consts::MAX_PRICE_AGE_SECS - 1);
-    assert_eq!(c.process_instruction(&swap(137_200_000, stale, stock_feed)).program_result, custom(E::BadPrice));
-    ok(&c.process_instruction(&swap(136_000_000, sol_feed, stock_feed)), "fair swap (oracle-checked)");
+    assert_eq!(c.process_instruction(&swap(0, stale, stock_feed)).program_result, custom(E::BadPrice));
+    // The crank takes the 2 SOL now and pays nothing yet: the coin is owed 98% of $137.20 in stock ($1 each), which
+    // the agent must hold when the new pool opens (the crank sells the SOL in between, e.g. through Jupiter).
+    ok(&c.process_instruction(&swap(0, sol_feed, stock_feed)), "swap: SOL to the crank, stock owed");
     assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_SWAPPED);
-    assert_eq!(amount_of(&c, &ata(&agent, &stock)), 136_000_000);
+    assert_eq!(amount_of(&c, &ata(&crank, &wsol())), 2 * SOL, "the crank holds the coin's SOL");
+    assert_eq!(amount_of(&c, &ata(&agent, &wsol())), 0);
+    let owed = coin_field_u64(&c, &k, state::coin::MOVE_OWED);
+    assert!(owed.abs_diff(134_456_000) <= 1, "owed {owed}: 98% of 137.2 stock");
 }
 
 fn fees_propose_ix(k: &Coin, proposer: &Pubkey, proposer_token: &Pubkey, round: u64, index: u32, fee_to: u8) -> (Instruction, Pubkey) {
@@ -1364,8 +1368,7 @@ fn a_stock_without_pyth_is_priced_by_its_raydium_pools_average() {
             ],
         )
     };
-    // 2 SOL = $137.20 = 68.6 stock at $2.00. Underpaying is refused.
-    assert_eq!(c.process_instruction(&swap(60_000_000, pool, obs, usdc_feed)).program_result, custom(E::UnfairSwap));
+    // 2 SOL = $137.20 = 68.6 stock at $2.00.
     // The price account must be the asset's reference pool, with that pool's own history and the USDC/USD price.
     let (other, other_obs) = (Pubkey::new_unique(), Pubkey::new_unique());
     put_raydium(&c, other, other_obs, &stock, &usdc, &history(now, 30, 9000, 0), 0);
@@ -1386,12 +1389,20 @@ fn a_stock_without_pyth_is_priced_by_its_raydium_pools_average() {
     let (t, cum) = spiked[37];
     spiked[37] = (t, cum - 6932 * 15 + 13863 * 15); // the last segment held tick 13863 (= $4.00)
     put_raydium(&c, pool, obs, &stock, &usdc, &spiked, 37);
-    // At ~$2.38 the fair amount is ~57.6 stock: 68.6 at the clean $2.00 would now be overpaid, 50 is refused.
-    assert_eq!(c.process_instruction(&swap(50_000_000, pool, obs, usdc_feed)).program_result, custom(E::UnfairSwap));
+    let snapshot = (get(&c, &k.coin), get(&c, &ata(&agent, &wsol())), get(&c, &ata(&crank, &wsol())));
+    ok(&c.process_instruction(&swap(0, pool, obs, usdc_feed)), "swap at the spiked average");
+    let owed = coin_field_u64(&c, &k, state::coin::MOVE_OWED) as f64 / 1e6;
+    assert!((owed - 137.2 / 2.378 * 0.98).abs() < 0.2, "owed {owed}: priced at the ~$2.38 average, not $4 ({:.1})", 137.2 / 4.0 * 0.98);
+    // Back to the clean history; this time the crank pays 68 stock up front (counted toward what is owed).
+    put(&c, k.coin, snapshot.0);
+    put(&c, ata(&agent, &wsol()), snapshot.1);
+    put(&c, ata(&crank, &wsol()), snapshot.2);
     put_raydium(&c, pool, obs, &stock, &usdc, &history(now, 30, 6932, 37), 37);
-    ok(&c.process_instruction(&swap(68_000_000, pool, obs, usdc_feed)), "fair swap priced by the pool's average");
+    ok(&c.process_instruction(&swap(68_000_000, pool, obs, usdc_feed)), "swap priced by the pool's average, paid up front");
     assert_eq!(get(&c, &k.coin).data[state::coin::MOVE_STAGE], state::MOVE_SWAPPED);
     assert_eq!(amount_of(&c, &ata(&agent, &stock)), 68_000_000);
+    let owed = coin_field_u64(&c, &k, state::coin::MOVE_OWED) as f64 / 1e6;
+    assert!((owed - 68.6 * 0.98).abs() < 0.05, "owed {owed}: 98% of 68.6 stock"); // 68 held >= 67.2 owed
 }
 
 #[test]
@@ -1461,4 +1472,58 @@ fn a_coin_on_a_pair_that_gained_a_price_can_vote_to_move() {
     ix.accounts.push(AccountMeta::new_readonly(asset_pda(&stock), false));
     ok(&c.process_instruction(&ix), "propose the move off the now-priced pair");
     assert_eq!(get(&c, &k.coin).data[state::coin::QUOTE_MOVABLE], 1);
+}
+
+#[test]
+fn the_new_pool_opens_only_once_the_agent_holds_what_the_coin_is_owed() {
+    use mutare_program::error::MutareError as E;
+    let c = ctx();
+    put_wsol_mint(&c);
+    let stock = stock();
+    let mut sm = vec![0u8; 82];
+    sm[44] = 6;
+    sm[45] = 1;
+    put(&c, stock, Account { lamports: SOL, data: sm, owner: token_program(), executable: false, rent_epoch: 0 });
+    let (k, r) = launch(&c, b"Trump", b"TRUMP", b"");
+    ok(&r, "launch");
+    let (old_pool, a_vault) = fake_pool(&c, &k, &k.coin, consts::SUPPLY);
+    ok(&c.process_instruction(&register_ix(&k, &old_pool, &a_vault)), "register_pool");
+    // Swapped: the coin is owed 1,000 stock units, its old pool's shape saved (r = 0.5).
+    let mut coin = get(&c, &k.coin);
+    coin.data[state::coin::MOVE_STAGE] = state::MOVE_SWAPPED;
+    coin.data[state::coin::MOVE_TO].copy_from_slice(stock.as_ref());
+    state::write_u32(&mut coin.data, state::coin::MOVE_SHAPE, 1 << 31);
+    state::write_u64(&mut coin.data, state::coin::MOVE_OWED, 1_000);
+    put(&c, k.coin, coin);
+    let agent = Pubkey::find_program_address(&[state::AGENT_SEED, k.mint.as_ref()], &pid()).0;
+    let crank = pk(&consts::CRANK);
+    put(&c, crank, sol_account(10 * SOL));
+    put(&c, ata(&agent, &k.mint), token_account(&k.mint, &agent, 1_000_000, false));
+    let create = |sqrt_price: u128| {
+        let mut data = vec![tag::REPOOL_CREATE];
+        data.extend(sqrt_price.to_le_bytes());
+        data.extend(1_000u128.to_le_bytes());
+        data.push(0);
+        let u = Pubkey::new_unique;
+        Instruction::new_with_bytes(pid(), &data, vec![
+            AccountMeta::new(crank, true), AccountMeta::new(k.coin, false), AccountMeta::new(agent, false),
+            AccountMeta::new(u(), true), AccountMeta::new(u(), false), AccountMeta::new_readonly(pk(&consts::DAMM_POOL_AUTHORITY), false),
+            AccountMeta::new(u(), false), AccountMeta::new(u(), false), AccountMeta::new(k.mint, false),
+            AccountMeta::new_readonly(stock, false), AccountMeta::new(u(), false), AccountMeta::new(u(), false),
+            AccountMeta::new(ata(&agent, &k.mint), false), AccountMeta::new(ata(&agent, &stock), false),
+            AccountMeta::new_readonly(token_program(), false), AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(pk(&consts::TOKEN_2022_PROGRAM), false), AccountMeta::new_readonly(pk(&consts::SYSTEM_PROGRAM), false),
+            AccountMeta::new_readonly(pk(&consts::DAMM_EVENT_AUTHORITY), false), AccountMeta::new_readonly(pk(&consts::DAMM_V2), false),
+            AccountMeta::new_readonly(pk(&consts::MEMO_PROGRAM), false), AccountMeta::new_readonly(old_pool, false),
+        ])
+    };
+    let sp = consts::START_SQRT_PRICE;
+    // One unit short of what is owed: refused before anything else happens (the whole move transaction fails).
+    put(&c, ata(&agent, &stock), token_account(&stock, &agent, 999, false));
+    assert_eq!(c.process_instruction(&create(sp)).program_result, custom(E::UnfairSwap));
+    // What is owed is there: the owed check passes (this stand-in then stops at the opening-price check).
+    put(&c, ata(&agent, &stock), token_account(&stock, &agent, 1_000, false));
+    let r = c.process_instruction(&create(sp)).program_result;
+    assert_ne!(r, custom(E::UnfairSwap), "the agent holds what it is owed");
+    assert_eq!(r, custom(E::BadNewPool));
 }
