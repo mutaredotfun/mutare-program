@@ -99,7 +99,8 @@ solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 
   --library-name mutare_program -- --features bpf-entrypoint,mainnet
 solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
   --library-name mutare_winternitz -- --features bpf-entrypoint,mainnet
-solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \n  --library-name mutare_falcon_vault -- --features bpf-entrypoint
+solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
+  --library-name mutare_falcon_vault -- --features bpf-entrypoint
 
 solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 05aadc06ced03acc042c9e201dfb4e825cbd69723a7932f973df932b0312f5e1
 solana-verify get-program-hash MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H   # 57b47de2c9ff31a91fefe510d68f25b5f1ee67dfe7c73945bfafb3231c9222f1
