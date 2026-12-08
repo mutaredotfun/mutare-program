@@ -32,13 +32,16 @@ balance to change three things about a coin: its **name** (metadata), where its 
   fee change and 24 hours after a pool move.
 - **Fees.** Of the pool's fees: 20% to the platform treasury, 60% to the coin's chosen direction (the dev, buyback
   and burn, or all holders), 20% to the voters of the coin's next passed change.
-- **Pool moves.** The crank withdraws the liquidity, swaps it into the new asset at a fresh Pyth price (bounded:
-  at most 2% short of the oracle value, 0.25% for anyone else running a move left for an hour; prices at most 60 s old), and opens the new pool; any unused remainder above
-  1% refuses the move.
-- **Pair assets.** An on-chain list (`["asset", mint]`), managed by the admin; reference prices refreshed by the
-  crank. 533 assets: tokenized stocks (xStocks, Backpack, PreStocks) and crypto, each with a market. Pool moves only
-  between assets with a live Pyth feed (24 crypto assets today); stocks are launch-only until their Pyth prices are
-  posted on chain. Tokenized stocks' share multiplier (Token-2022 scaled UI amount) is applied.
+- **Pool moves.** The crank withdraws the liquidity, swaps it into the new asset at a price the program reads on
+  chain, and opens the new pool; any unused remainder above 1% refuses the move. The swap is bounded: at most 2% short
+  of that value (0.25% for anyone else running a move left for an hour). Crypto is priced by Pyth (at most 60 s old).
+  A tokenized stock is priced by its reference Raydium CLMM pool against USDC or SOL: the pool's 20-minute average
+  from its own on-chain price history (a swap records the price that held before it, so a price pushed inside a
+  transaction never counts), times Pyth USDC/USD or SOL/USD; a pool not traded for 6 hours is refused.
+- **Pair assets.** An on-chain list (`["asset", mint]`), managed by the admin (`remove_asset` closes a disabled
+  one); reference prices refreshed by the crank. 467 assets: tokenized stocks (xStocks, Backpack, PreStocks) and
+  crypto, each with a market. Pool moves only between assets with a price source: 24 crypto assets with a live Pyth
+  feed and 50 stocks with a deep reference pool; the other stocks are launch-only.
 
 | Tag | Instruction | Who |
 |---|---|---|
@@ -60,7 +63,7 @@ balance to change three things about a coin: its **name** (metadata), where its 
 | 19 | `set_asset_price` | crank |
 | 20 | `repool_cancel` | crank, or anyone after 6 h |
 
-Meteora DAMM v2, Metaplex, Pyth and SPL instructions are encoded by hand from their published layouts; no
+Meteora DAMM v2, Raydium CLMM (read only), Metaplex, Pyth and SPL instructions and accounts are encoded by hand from their published layouts; no
 third-party program code is vendored.
 
 ## Winternitz vault
@@ -88,7 +91,7 @@ solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 
 solana-verify build --base-image solanafoundation/solana-verifiable-build:4.3.0 --arch v3 \
   --library-name mutare_winternitz -- --features bpf-entrypoint,mainnet
 
-solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # c21aec4658810282e096a11b758fe266bcfab00e67d8cdcc4357c6e0cf0757c4
+solana-verify get-program-hash MUTAREePjrAzDJ5T6zVbKa7eWVQRCZdAfcdSQNnCT65   # 1aa9b4f742735e59f10e8bde7089db2e93d8aba87fd820fdf0e4bf1a588c37d5
 solana-verify get-program-hash MUTAREJyKTPPXKPvM5fcjc9oH2qnw4r2NPYLuyF7p5H   # 57b47de2c9ff31a91fefe510d68f25b5f1ee67dfe7c73945bfafb3231c9222f1
 ```
 
